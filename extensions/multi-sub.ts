@@ -3822,9 +3822,7 @@ function normalizeSwitchAllowedProviderNames(cwd: string): string[] | undefined 
 function getSwitchableProviderOptions(
 	ctx: ExtensionContext | ExtensionCommandContext,
 ): Array<{ providerName: string; label: string; description: string }> {
-	const config = loadGlobalConfig();
-	const envEntries = parseEnvConfig();
-	const allSubs = normalizeEntries(mergeConfigs(config, envEntries));
+	const effective = loadEffectiveConfig(ctx.cwd);
 	const allowedProviderNames = normalizeSwitchAllowedProviderNames(ctx.cwd);
 	const allowed = allowedProviderNames ? new Set(allowedProviderNames) : undefined;
 	const options: Array<{ providerName: string; label: string; description: string }> = [];
@@ -3844,19 +3842,73 @@ function getSwitchableProviderOptions(
 			"base provider",
 		);
 	}
-	for (const entry of allSubs) {
+	for (const entry of effective.subscriptions) {
 		push(subProviderName(entry), subDisplayName(entry), "extra subscription");
 	}
+	for (const pool of effective.pools) {
+		if (!pool.enabled) continue;
+		for (const member of pool.members) {
+			push(
+				member,
+				PROVIDER_TEMPLATES[member]?.displayName || `${pool.name} (${member})`,
+				`pool: ${pool.name}`,
+			);
+		}
+	}
 	return options;
+}
+
+function resolveProviderFamily(providerName: string, pools: PoolConfig[]): string {
+	const base = getBaseProvider(providerName);
+	if (base) return base;
+	const pool = pools.find((p) => p.members.includes(providerName) || p.baseProvider === providerName);
+	return pool?.baseProvider || providerName;
+}
+
+function resolveChainDefaultModelId(effective: EffectiveConfig, providerName: string): string | undefined {
+	for (const chain of effective.chains) {
+		if (!chain.enabled) continue;
+		for (const entry of chain.entries) {
+			if (!entry.enabled || !entry.model) continue;
+			const pool = effective.pools.find((p) => p.name === entry.pool && p.enabled);
+			if (!pool) continue;
+			if (pool.members.includes(providerName) || pool.baseProvider === providerName) {
+				return entry.model;
+			}
+		}
+	}
+	return undefined;
 }
 
 function resolveSwitchTargetModel(
 	ctx: ExtensionContext | ExtensionCommandContext,
 	providerName: string,
 	preferredModelId?: string,
+	currentProvider?: string,
 ): Model<Api> | undefined {
 	if (!getAuthStorage(ctx).hasAuth(providerName)) {
 		return undefined;
+	}
+	const effective = loadEffectiveConfig(ctx.cwd);
+	const sameFamily = Boolean(
+		currentProvider &&
+		resolveProviderFamily(currentProvider, effective.pools) ===
+			resolveProviderFamily(providerName, effective.pools),
+	);
+	if (sameFamily && preferredModelId) {
+		const preferred = ctx.modelRegistry.find(providerName, preferredModelId);
+		if (preferred) {
+			return preferred as Model<Api>;
+		}
+	}
+	if (!sameFamily) {
+		const chainModelId = resolveChainDefaultModelId(effective, providerName);
+		if (chainModelId) {
+			const chainModel = ctx.modelRegistry.find(providerName, chainModelId);
+			if (chainModel) {
+				return chainModel as Model<Api>;
+			}
+		}
 	}
 	if (preferredModelId) {
 		const preferred = ctx.modelRegistry.find(providerName, preferredModelId);
@@ -3865,16 +3917,16 @@ function resolveSwitchTargetModel(
 		}
 	}
 	const baseProvider = getBaseProvider(providerName);
-	if (!baseProvider) {
-		return undefined;
-	}
-	for (const baseModel of getModels(baseProvider as any) as Model<Api>[]) {
-		const candidate = ctx.modelRegistry.find(providerName, baseModel.id);
-		if (candidate) {
-			return candidate as Model<Api>;
+	if (baseProvider) {
+		for (const baseModel of getModels(baseProvider as any) as Model<Api>[]) {
+			const candidate = ctx.modelRegistry.find(providerName, baseModel.id);
+			if (candidate) {
+				return candidate as Model<Api>;
+			}
 		}
 	}
-	return undefined;
+	const liveModels = ctx.modelRegistry.getAll?.() as Model<Api>[] | undefined;
+	return liveModels?.find((model) => model.provider === providerName);
 }
 
 async function handleSubsSwitch(
@@ -3915,7 +3967,7 @@ async function handleSubsSwitch(
 		return;
 	}
 
-	const nextModel = resolveSwitchTargetModel(ctx, selected.providerName, ctx.model?.id);
+	const nextModel = resolveSwitchTargetModel(ctx, selected.providerName, ctx.model?.id, ctx.model?.provider);
 	if (!nextModel) {
 		ctx.ui.notify(`No selectable models found for ${selected.label}.`, "error");
 		return;
