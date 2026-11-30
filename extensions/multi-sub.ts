@@ -1530,12 +1530,15 @@ function collectQuotaAccounts(ctx: ExtensionContext): QuotaAccount[] {
 		if (getAuthStorage(ctx).hasAuth(checker.baseProvider)) {
 			pushAccount(
 				checker.baseProvider,
-				PROVIDER_TEMPLATES[checker.baseProvider]?.displayName || checker.baseProvider,
+				getProviderDisplayName(checker.baseProvider, allSubs, config.providerLabels),
 			);
 		}
 		for (const entry of allSubs) {
 			if (entry.provider !== checker.baseProvider) continue;
-			pushAccount(subProviderName(entry), subDisplayName(entry));
+			pushAccount(
+				subProviderName(entry),
+				getProviderDisplayName(subProviderName(entry), allSubs, config.providerLabels),
+			);
 		}
 	}
 
@@ -1977,6 +1980,8 @@ interface MultiPassConfig {
 	presets: PresetConfig[];
 	/** Optional model-equivalence table used when failover crosses pools. */
 	tiers?: TierConfig[];
+	/** Optional friendly labels for base/extension providers (keyed by provider id). */
+	providerLabels?: Record<string, string>;
 }
 
 /**
@@ -2051,6 +2056,8 @@ interface EffectiveConfig {
 	presets: PresetConfig[];
 	/** Model-equivalence table. Global only - a project cannot redefine tiers. */
 	tiers?: TierConfig[];
+	/** Friendly labels for base/extension providers (global). */
+	providerLabels?: Record<string, string>;
 	/** Exact provider names allowed in this project, if restricted. */
 	allowedProviderNames?: string[];
 	/** Which project config was loaded from, if any */
@@ -2087,15 +2094,28 @@ function normalizeTiers(raw: unknown): TierConfig[] | undefined {
 	return tiers.length > 0 ? tiers : undefined;
 }
 
+function normalizeProviderLabels(raw: unknown): Record<string, string> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const labels: Record<string, string> = {};
+	for (const [provider, label] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof label === "string" && label.trim() !== "") {
+			labels[provider] = label.trim();
+		}
+	}
+	return Object.keys(labels).length > 0 ? labels : undefined;
+}
+
 function normalizeMultiPassConfig(raw: unknown): MultiPassConfig {
 	const parsed = raw && typeof raw === "object" ? (raw as Partial<MultiPassConfig>) : {};
 	const tiers = normalizeTiers(parsed.tiers);
+	const providerLabels = normalizeProviderLabels(parsed.providerLabels);
 	return {
 		subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
 		pools: Array.isArray(parsed.pools) ? parsed.pools : [],
 		chains: Array.isArray(parsed.chains) ? parsed.chains : [],
 		presets: Array.isArray(parsed.presets) ? parsed.presets : [],
 		...(tiers ? { tiers } : {}),
+		...(providerLabels ? { providerLabels } : {}),
 	};
 }
 
@@ -2174,6 +2194,7 @@ function loadEffectiveConfig(cwd: string): EffectiveConfig {
 			chains: global.chains,
 			presets: global.presets,
 			...(global.tiers ? { tiers: global.tiers } : {}),
+			...(global.providerLabels ? { providerLabels: global.providerLabels } : {}),
 		};
 	}
 
@@ -2197,6 +2218,7 @@ function loadEffectiveConfig(cwd: string): EffectiveConfig {
 		chains,
 		presets: global.presets,
 		...(global.tiers ? { tiers: global.tiers } : {}),
+		...(global.providerLabels ? { providerLabels: global.providerLabels } : {}),
 		allowedProviderNames,
 		projectConfigPath: projectConfigPath(cwd),
 	};
@@ -2240,12 +2262,21 @@ function saveProjectConfig(cwd: string, config: ProjectConfig): void {
 	saveJsonConfig(projectConfigPath(cwd), config);
 }
 
-function getProviderDisplayName(providerName: string, subscriptions: SubEntry[]): string {
+function getProviderDisplayName(
+	providerName: string,
+	subscriptions: SubEntry[],
+	providerLabels?: Record<string, string>,
+): string {
 	const subEntry = subscriptions.find((entry) => subProviderName(entry) === providerName);
 	if (subEntry) {
+		if (!subEntry.label && providerLabels?.[providerName]) {
+			return subDisplayName({ ...subEntry, label: providerLabels[providerName] });
+		}
 		return subDisplayName(subEntry);
 	}
-	return PROVIDER_TEMPLATES[providerName]?.displayName || providerName;
+	const baseName = PROVIDER_TEMPLATES[providerName]?.displayName || providerName;
+	const label = providerLabels?.[providerName];
+	return label ? `${label} — ${baseName}` : baseName;
 }
 
 function getProjectScopedProviderNames(
@@ -3855,19 +3886,25 @@ function getSwitchableProviderOptions(
 	for (const providerName of SUPPORTED_PROVIDERS) {
 		push(
 			providerName,
-			PROVIDER_TEMPLATES[providerName]?.displayName || providerName,
+			getProviderDisplayName(providerName, effective.subscriptions, effective.providerLabels),
 			"base provider",
 		);
 	}
 	for (const entry of effective.subscriptions) {
-		push(subProviderName(entry), subDisplayName(entry), "extra subscription");
+		const providerName = subProviderName(entry);
+		push(
+			providerName,
+			getProviderDisplayName(providerName, effective.subscriptions, effective.providerLabels),
+			"extra subscription",
+		);
 	}
 	for (const pool of effective.pools) {
 		if (!pool.enabled) continue;
 		for (const member of pool.members) {
+			const labeled = getProviderDisplayName(member, effective.subscriptions, effective.providerLabels);
 			push(
 				member,
-				PROVIDER_TEMPLATES[member]?.displayName || `${pool.name} (${member})`,
+				labeled !== member ? labeled : `${pool.name} (${member})`,
 				`pool: ${pool.name}`,
 			);
 		}
@@ -6551,13 +6588,17 @@ function formatPresetEntry(entry: PresetEntry): string {
 	const config = loadGlobalConfig();
 	const envEntries = parseEnvConfig();
 	const allSubs = normalizeEntries(mergeConfigs(config, envEntries));
-	const displayName = getProviderDisplayName(entry.provider, allSubs);
+	const displayName = getProviderDisplayName(entry.provider, allSubs, config.providerLabels);
 	return `${displayName} / ${entry.model}`;
 }
 
 /** Lightweight version that takes pre-loaded subs to avoid re-reading config per entry. */
-function formatPresetEntryWith(entry: PresetEntry, allSubs: SubEntry[]): string {
-	const displayName = getProviderDisplayName(entry.provider, allSubs);
+function formatPresetEntryWith(
+	entry: PresetEntry,
+	allSubs: SubEntry[],
+	providerLabels?: Record<string, string>,
+): string {
+	const displayName = getProviderDisplayName(entry.provider, allSubs, providerLabels);
 	return `${displayName} / ${entry.model}`;
 }
 
