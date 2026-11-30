@@ -3287,10 +3287,12 @@ class PoolManager {
 				// fallback and the session keeps its tier across the hop. Same-pool
 				// rotation above already keeps currentModel.id; this makes the two
 				// agree instead of contradicting each other 70 lines apart.
+				const tierSourceBase = options?.originModel?.baseProvider ?? (pool.baseProvider || currentModel.provider);
+				const tierSourceModelId = options?.originModel?.modelId ?? currentModel.id;
 				const tierModel = resolveTierEquivalent(
 					config.tiers,
-					pool.baseProvider || currentModel.provider,
-					currentModel.id,
+					tierSourceBase,
+					tierSourceModelId,
 					targetPool.baseProvider || member,
 				);
 				// A tier naming a model this provider does not serve must not be used:
@@ -3315,8 +3317,8 @@ class PoolManager {
 								modelSource: "tier" as const,
 								tierName: findTierName(
 									config.tiers,
-									pool.baseProvider || currentModel.provider,
-									currentModel.id,
+									tierSourceBase,
+									tierSourceModelId,
 								),
 							}
 							: { modelSource: "chain-default" as const }
@@ -3543,6 +3545,15 @@ class PoolManager {
 		}
 	}
 
+	private buildOriginModel(currentModel?: Model<Api>): { baseProvider: string; modelId: string } | undefined {
+		if (!currentModel) return undefined;
+		const pool = this.getPoolForProvider(currentModel.provider);
+		return {
+			baseProvider: pool?.baseProvider || getBaseProvider(currentModel.provider) || currentModel.provider,
+			modelId: currentModel.id,
+		};
+	}
+
 	private ensureCascadeState(prompt: string | null, currentModel: Model<Api>): FailoverCascadeState {
 		// A continuation without user text still owns a single retry cascade.
 		prompt ??= "";
@@ -3553,9 +3564,13 @@ class PoolManager {
 				attemptedProviders: new Set([currentModel.provider]),
 				visitedChainIndexes: new Set<number>(),
 				retriedInPlace: new Map<string, number>(),
+				originModel: this.buildOriginModel(currentModel),
 			};
 		} else {
 			this.cascadeState.attemptedProviders.add(currentModel.provider);
+			if (!this.cascadeState.originModel) {
+				this.cascadeState.originModel = this.buildOriginModel(currentModel);
+			}
 		}
 
 		return this.cascadeState;
@@ -3572,6 +3587,7 @@ class PoolManager {
 				attemptedProviders: new Set(currentModel ? [currentModel.provider] : []),
 				visitedChainIndexes: new Set<number>(),
 				retriedInPlace: new Map<string, number>(),
+				originModel: this.buildOriginModel(currentModel),
 			};
 			if (currentModel) {
 				const pool = this.getPoolForProvider(currentModel.provider);
@@ -3668,6 +3684,7 @@ class PoolManager {
 			{
 				attemptedProviders: cascade.attemptedProviders,
 				visitedChainIndexes: cascade.visitedChainIndexes,
+				originModel: cascade.originModel,
 			},
 		);
 
@@ -5525,6 +5542,7 @@ interface FailoverSkip {
 interface FailoverPlanOptions {
 	attemptedProviders?: Set<string>;
 	visitedChainIndexes?: Set<number>;
+	originModel?: { baseProvider: string; modelId: string };
 }
 
 interface FailoverPlan {
@@ -5544,6 +5562,8 @@ interface FailoverCascadeState {
 	 * reaches retryInPlaceAttempts(), the next failure rotates.
 	 */
 	retriedInPlace: Map<string, number>;
+	/** Model that started this turn's cascade, so multi-hop tier mapping does not drift. */
+	originModel?: { baseProvider: string; modelId: string };
 }
 
 /**
@@ -5998,11 +6018,118 @@ async function handlePoolChainStatus(
 	);
 }
 
+function resolvePoolNameForChainToken(
+	token: string,
+	chain: ChainConfig,
+	pools: PoolConfig[],
+): string | undefined {
+	const needle = token.trim().toLowerCase();
+	if (!needle) return undefined;
+	const aliases: Record<string, string[]> = {
+		claude: ["anthropic"],
+		google: ["google-oauth-v2", "google-gemini-cli", "google-antigravity", "gemini"],
+		gemini: ["google-oauth-v2", "google-gemini-cli", "google-antigravity", "gemini"],
+		openai: ["openai-codex", "codex"],
+		codex: ["openai-codex", "codex"],
+	};
+	const accepted = new Set([needle, ...(aliases[needle] ?? [])]);
+	for (const entry of chain.entries) {
+		if (accepted.has(entry.pool.toLowerCase())) return entry.pool;
+		const pool = pools.find((p) => p.name === entry.pool);
+		if (pool && accepted.has((pool.baseProvider || "").toLowerCase())) return entry.pool;
+	}
+	return undefined;
+}
+
+async function handlePoolChainOrder(
+	ctx: ExtensionCommandContext,
+	poolManager: PoolManager,
+	rawTokens: string[] = [],
+): Promise<void> {
+	const config = loadGlobalConfig();
+	if (config.chains.length === 0) {
+		ctx.ui.notify("No chains configured. Use /pool chain create first.", "info");
+		return;
+	}
+
+	let tokens = rawTokens.filter(Boolean);
+	let chain: ChainConfig | undefined;
+	if (tokens.length > 0) {
+		const byName = findChainByName(config.chains, tokens[0]);
+		if (byName) {
+			chain = byName;
+			tokens = tokens.slice(1);
+		}
+	}
+	if (!chain) {
+		if (config.chains.length === 1) {
+			chain = config.chains[0];
+		} else if (tokens.length > 0) {
+			chain = config.chains.find((c) => c.enabled) ?? config.chains[0];
+		} else {
+			const picked = await ctx.ui.select(
+				"Reorder Chain",
+				config.chains.map((c) => `${c.name} -- ${c.entries.map((e) => e.pool).join(" -> ")}`),
+			);
+			if (!picked) return;
+			chain = findChainByName(config.chains, picked.split(" -- ")[0]);
+		}
+	}
+	if (!chain || chain.entries.length < 2) {
+		ctx.ui.notify("Need a chain with at least 2 pools to reorder.", "info");
+		return;
+	}
+
+	let orderedPools: string[];
+	if (tokens.length > 0) {
+		orderedPools = [];
+		for (const token of tokens) {
+			const poolName = resolvePoolNameForChainToken(token, chain, config.pools);
+			if (!poolName) {
+				const valid = chain.entries.map((e) => e.pool).join(", ");
+				ctx.ui.notify(`Unknown pool "${token}" in chain "${chain.name}" (available: ${valid}).`, "error");
+				return;
+			}
+			if (!orderedPools.includes(poolName)) orderedPools.push(poolName);
+		}
+	} else {
+		orderedPools = [];
+		const remaining = chain.entries.map((e) => e.pool);
+		while (remaining.length > 1) {
+			const position = orderedPools.length + 1;
+			const picked = await ctx.ui.select(
+				`Chain "${chain.name}" priority #${position}`,
+				remaining,
+			);
+			if (!picked) return;
+			orderedPools.push(picked);
+			remaining.splice(remaining.indexOf(picked), 1);
+		}
+		orderedPools.push(...remaining);
+	}
+
+	const nextEntries: ChainEntryConfig[] = [];
+	for (const poolName of orderedPools) {
+		const entry = chain.entries.find((e) => e.pool === poolName);
+		if (entry) nextEntries.push(entry);
+	}
+	for (const entry of chain.entries) {
+		if (!orderedPools.includes(entry.pool)) nextEntries.push(entry);
+	}
+	chain.entries = nextEntries;
+	saveGlobalConfig(config);
+	ctx.ui.notify(
+		`Chain "${chain.name}" order: ${chain.entries.map((e) => e.pool).join(" -> ")}`,
+		"info",
+	);
+}
+
 async function handlePoolChainMenu(
 	ctx: ExtensionCommandContext,
 	poolManager: PoolManager,
 ): Promise<void> {
 	const actions = [
+		"order    -- Change pool priority order",
 		"create   -- Create a new fallback chain",
 		"list     -- Show all chains",
 		"toggle   -- Enable/disable a chain",
@@ -6015,6 +6142,8 @@ async function handlePoolChainMenu(
 
 	const action = selected.split(" ")[0].trim();
 	switch (action) {
+		case "order":
+			return handlePoolChainOrder(ctx, poolManager);
 		case "create":
 			return handlePoolChainCreate(ctx, poolManager);
 		case "list":
@@ -6955,7 +7084,7 @@ export default function multiSub(pi: ExtensionAPI) {
 	pi.registerCommand("pool", {
 		description: "Manage subscription rotation pools",
 		getArgumentCompletions: (prefix: string) => {
-			const subcommands = ["create", "list", "chain", "toggle", "remove", "status", "trace", "project"];
+			const subcommands = ["order", "create", "list", "chain", "toggle", "remove", "status", "trace", "project"];
 			const filtered = subcommands.filter((s) => s.startsWith(prefix));
 			return filtered.length > 0
 				? filtered.map((s) => ({ value: s, label: s }))
@@ -6971,6 +7100,9 @@ export default function multiSub(pi: ExtensionAPI) {
 			const chainSubcommand = parts[1] || "";
 			const traceSubcommand = parts[1] || "";
 			switch (subcommand) {
+				case "order":
+				case "reorder":
+					return handlePoolChainOrder(ctx, poolManager, parts.slice(1));
 				case "create":
 				case "new":
 					return handlePoolCreate(ctx, poolManager);
@@ -6981,6 +7113,9 @@ export default function multiSub(pi: ExtensionAPI) {
 					switch (chainSubcommand) {
 						case "":
 							return handlePoolChainMenu(ctx, poolManager);
+						case "order":
+						case "reorder":
+							return handlePoolChainOrder(ctx, poolManager, parts.slice(2));
 						case "list":
 						case "ls":
 							return handlePoolChainList(ctx, poolManager);
