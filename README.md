@@ -84,6 +84,8 @@ When one account hits a rate limit during an assistant turn, multi-pass automati
 /pool list         Show pools; select one for quick actions
 /pool chain        Open chain manager
 /pool toggle       Enable/disable a pool
+/pool disable [p]  Keep account p (e.g. openai-codex) out of failover; no arg opens a picker
+/pool enable [p]   Put account p back into failover (stored as disabledProviders in multi-pass.json)
 /pool remove       Delete a pool (keeps subscriptions; prunes linked chain entries)
 /pool status       Member health (logged in, rate limited, cooling down)
 /pool trace        Manage the opt-in routing decision trace

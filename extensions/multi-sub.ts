@@ -1982,6 +1982,8 @@ interface MultiPassConfig {
 	tiers?: TierConfig[];
 	/** Optional friendly labels for base/extension providers (keyed by provider id). */
 	providerLabels?: Record<string, string>;
+	/** Pool members never picked by failover (manual /subs switch still works). */
+	disabledProviders?: string[];
 }
 
 /**
@@ -2116,7 +2118,15 @@ function normalizeMultiPassConfig(raw: unknown): MultiPassConfig {
 		presets: Array.isArray(parsed.presets) ? parsed.presets : [],
 		...(tiers ? { tiers } : {}),
 		...(providerLabels ? { providerLabels } : {}),
+		...(Array.isArray(parsed.disabledProviders) && parsed.disabledProviders.length > 0
+			? { disabledProviders: parsed.disabledProviders.filter((p) => typeof p === "string") }
+			: {}),
 	};
+}
+
+/** Read fresh each call so /pool disable applies to the running session and sub-agents at once. */
+function isProviderDisabled(providerName: string): boolean {
+	return loadGlobalConfig().disabledProviders?.includes(providerName) ?? false;
 }
 
 function normalizeProjectConfig(raw: unknown): ProjectConfig {
@@ -3141,6 +3151,7 @@ class PoolManager {
 		const now = Date.now();
 		return pool.members.filter((member) => {
 			if (!authStorage.hasAuth(member)) return false;
+			if (isProviderDisabled(member)) return false;
 			const exhaustedAt = this.exhaustedAt(state, member);
 			if (exhaustedAt && now - exhaustedAt < state.cooldownMs) return false;
 			if (exhaustedAt && now - exhaustedAt >= state.cooldownMs) {
@@ -5563,6 +5574,7 @@ interface FailoverSkip {
 	poolName: string;
 	reason:
 		| "no-auth"
+		| "disabled-member"
 		| "exhausted"
 		| "missing-pool"
 		| "disabled-entry"
@@ -5713,6 +5725,14 @@ function classifyPoolMemberSkip(
 			poolName,
 			reason: "no-auth",
 			detail: `${provider} skipped (no auth)` ,
+		};
+	}
+	if (isProviderDisabled(provider)) {
+		return {
+			type: "pool-member",
+			poolName,
+			reason: "disabled-member",
+			detail: `${provider} skipped (disabled, /pool enable ${provider})`,
 		};
 	}
 	if (exhausted) {
@@ -6157,6 +6177,45 @@ async function handlePoolChainOrder(
 	saveGlobalConfig(config);
 	ctx.ui.notify(
 		`Chain "${chain.name}" order: ${chain.entries.map((e) => e.pool).join(" -> ")}`,
+		"info",
+	);
+}
+
+/** `/pool enable|disable [provider]`: keep an account in its pool but out of failover. */
+async function handlePoolMemberEnable(
+	ctx: ExtensionCommandContext,
+	enable: boolean,
+	token?: string,
+): Promise<void> {
+	const config = loadGlobalConfig();
+	const members = [...new Set(config.pools.flatMap((p) => p.members))];
+	const disabled = new Set(config.disabledProviders ?? []);
+	const name = (p: string) => getProviderDisplayName(p, config.subscriptions, config.providerLabels);
+	let provider = token;
+	if (!provider) {
+		const candidates = members.filter((p) => (enable ? disabled.has(p) : !disabled.has(p)));
+		if (candidates.length === 0) {
+			ctx.ui.notify(enable ? "No disabled accounts." : "No enabled accounts to disable.", "info");
+			return;
+		}
+		const picked = await ctx.ui.select(
+			enable ? "Enable account for failover" : "Disable account for failover",
+			candidates.map((p) => `${p} -- ${name(p)}`),
+		);
+		if (!picked) return;
+		provider = picked.split(" -- ")[0];
+	}
+	if (!members.includes(provider)) {
+		ctx.ui.notify(`Unknown pool member "${provider}" (available: ${members.join(", ")}).`, "error");
+		return;
+	}
+	if (enable) disabled.delete(provider);
+	else disabled.add(provider);
+	config.disabledProviders = disabled.size > 0 ? [...disabled] : undefined;
+	saveGlobalConfig(config);
+	const off = members.filter((p) => disabled.has(p));
+	ctx.ui.notify(
+		`${provider} (${name(provider)}) ${enable ? "enabled" : "disabled"} for failover. Disabled: ${off.join(", ") || "none"}.`,
 		"info",
 	);
 }
@@ -7125,7 +7184,7 @@ export default function multiSub(pi: ExtensionAPI) {
 	pi.registerCommand("pool", {
 		description: "Manage subscription rotation pools",
 		getArgumentCompletions: (prefix: string) => {
-			const subcommands = ["order", "create", "list", "chain", "toggle", "remove", "status", "trace", "project"];
+			const subcommands = ["order", "enable", "disable", "create", "list", "chain", "toggle", "remove", "status", "trace", "project"];
 			const filtered = subcommands.filter((s) => s.startsWith(prefix));
 			return filtered.length > 0
 				? filtered.map((s) => ({ value: s, label: s }))
@@ -7144,6 +7203,9 @@ export default function multiSub(pi: ExtensionAPI) {
 				case "order":
 				case "reorder":
 					return handlePoolChainOrder(ctx, poolManager, parts.slice(1));
+				case "enable":
+				case "disable":
+					return handlePoolMemberEnable(ctx, subcommand === "enable", parts[1]);
 				case "create":
 				case "new":
 					return handlePoolCreate(ctx, poolManager);
