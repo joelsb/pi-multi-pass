@@ -99,6 +99,8 @@ process.env.MULTI_PASS_RETRY_IN_PLACE_MS = "0";
 		},
 		registerProvider() {},
 		registerCommand() {},
+		getThinkingLevel: () => "medium",
+		setThinkingLevel() {},
 		async setModel(model) {
 			currentModel = model;
 			return true;

@@ -453,6 +453,14 @@ function createAuthCompat(modelRegistry: ExtensionContext["modelRegistry"]): Aut
  */
 let registryRef: ExtensionContext["modelRegistry"] | undefined;
 
+// pi.setModel applies the settings default thinking level; an account switch must keep the session's level.
+async function setModelKeepThinking(pi: ExtensionAPI, model: Parameters<ExtensionAPI["setModel"]>[0]): Promise<boolean> {
+	const level = pi.getThinkingLevel();
+	const success = await pi.setModel(model);
+	if (success) pi.setThinkingLevel(level);
+	return success;
+}
+
 function getAuthStorage(ctx: ExtensionContext | ExtensionCommandContext): AuthCompat {
 	registryRef = ctx.modelRegistry;
 	return createAuthCompat(ctx.modelRegistry);
@@ -3771,7 +3779,7 @@ class PoolManager {
 			return false;
 		}
 
-		const success = await this.pi.setModel(nextModel);
+		const success = await setModelKeepThinking(this.pi, nextModel);
 		if (!success) {
 			ctx.ui.notify(
 				`[pool:${nextCandidate.poolName}] ${nextCandidate.provider} skipped (authentication unavailable during switch); cascade exhausted; no later eligible target`,
@@ -4044,7 +4052,7 @@ async function handleSubsSwitch(
 		return;
 	}
 
-	const success = await pi.setModel(nextModel);
+	const success = await setModelKeepThinking(pi, nextModel);
 	if (!success) {
 		ctx.ui.notify(`Failed to switch to ${selected.label}.`, "error");
 		return;
@@ -6812,7 +6820,7 @@ async function handlePresetActivate(
 		const model = ctx.modelRegistry.find(entry.provider, entry.model);
 		if (!model) continue;
 
-		const success = await pi.setModel(model);
+		const success = await setModelKeepThinking(pi, model);
 		if (!success) continue;
 
 		const prettyEntry = formatPresetEntryWith(entry, allSubs);
@@ -6964,7 +6972,7 @@ export default function multiSub(pi: ExtensionAPI) {
 
 			projectRestrictionSwitchInFlight = true;
 			try {
-				const success = await pi.setModel(model);
+				const success = await setModelKeepThinking(pi, model);
 				if (!success) continue;
 				const displayName = getProviderDisplayName(providerName, effective.subscriptions);
 				ctx.ui.notify(
@@ -7006,7 +7014,7 @@ export default function multiSub(pi: ExtensionAPI) {
 			if (!target) return;
 			projectRestrictionSwitchInFlight = true;
 			try {
-				if (!(await pi.setModel(target))) return;
+				if (!(await setModelKeepThinking(pi, target))) return;
 			} finally {
 				projectRestrictionSwitchInFlight = false;
 			}

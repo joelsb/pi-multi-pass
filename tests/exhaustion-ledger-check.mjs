@@ -89,6 +89,8 @@ async function spawnInstance(label) {
 		},
 		registerProvider() {},
 		registerCommand() {},
+		getThinkingLevel: () => "medium",
+		setThinkingLevel() {},
 		async setModel(model) {
 			currentModel = model;
 			return true;

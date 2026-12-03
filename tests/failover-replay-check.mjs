@@ -100,6 +100,8 @@ const pi = {
 	},
 	registerProvider() {},
 	registerCommand() {},
+	getThinkingLevel: () => "medium",
+	setThinkingLevel() {},
 	async setModel(model) {
 		modelSwitches.push(`${model.provider}:${model.id}`);
 		currentModel = model;
