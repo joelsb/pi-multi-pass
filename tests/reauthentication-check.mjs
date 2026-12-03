@@ -34,4 +34,20 @@ assert.equal(isTerminalRefreshError("OAuth refresh token was revoked"), true);
 assert.equal(isTerminalRefreshError("429: rate limit exceeded"), false);
 assert.equal(isTerminalRefreshError("401: access token expired"), false);
 
+// A dead refresh token must hand the turn to the next pool member, and must
+// not be retried in place: Anthropic reports it as status=400.
+const realExpired =
+	'OAuth refresh failed for anthropic-2: Anthropic token refresh request failed. url=https://platform.claude.com/v1/oauth/token; details=Error: HTTP request failed. status=400; body={"error": "invalid_grant", "error_description": "Refresh token expired"}';
+assert.equal(isTerminalRefreshError(realExpired), true);
+assert.match(
+	source,
+	/if \(!isRateLimitError\(errorMessage\) && !isTerminalOAuthRefreshError\(errorMessage\)\) return false;/,
+	"handleError must fail over on a terminal OAuth refresh error",
+);
+assert.match(
+	source,
+	/retryInPlaceHelps\(errorMessage\) &&\s*!isTerminalOAuthRefreshError\(errorMessage\)/,
+	"a dead refresh token must not be retried in place",
+);
+
 console.log("reauthentication checks passed");

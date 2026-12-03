@@ -3671,7 +3671,8 @@ class PoolManager {
 		config: MultiPassConfig,
 	): Promise<boolean> {
 		if (!currentModel) return false;
-		if (!isRateLimitError(errorMessage)) return false;
+		// A dead refresh token cannot serve this turn either: fail over, never retry in place.
+		if (!isRateLimitError(errorMessage) && !isTerminalOAuthRefreshError(errorMessage)) return false;
 
 		const pool = this.getPoolForProvider(currentModel.provider);
 		if (!pool) return false;
@@ -3699,6 +3700,7 @@ class PoolManager {
 			inPlaceMax > 0 &&
 			lastUserPrompt &&
 			retryInPlaceHelps(errorMessage) &&
+			!isTerminalOAuthRefreshError(errorMessage) &&
 			inPlaceSpent < inPlaceMax
 		) {
 			const attempt = inPlaceSpent + 1;
