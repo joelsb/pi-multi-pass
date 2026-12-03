@@ -7072,11 +7072,21 @@ export default function multiSub(pi: ExtensionAPI) {
 		poolManager.startTurn(event.prompt, ctx.model);
 	});
 
-	// agent_end is emitted before pi 0.84.4's automatic retry settles. For an
-	// error pi retries (408/409/429/5xx) rotating is enough - AgentSession re-runs
-	// the turn with agent.continue() and enqueuing lastUserPrompt here would
-	// create one duplicate follow-up per failed account. For an error pi does not
-	// retry, handleError replays the turn itself; see piWillRetryTurn.
+	// Native retries start another low-level run. Only a selected account that
+	// has not received that run needs a context-only continuation at settlement.
+	let pendingRetry: { failure: AgentEndEvent["messages"][number]; provider: string; modelId: string } | undefined;
+	pi.on("agent_start", () => { pendingRetry = undefined; });
+	pi.on("agent_before_settle", (event, ctx) => {
+		const pending = pendingRetry;
+		pendingRetry = undefined;
+		if (!pending || event.outcome !== "error" || ctx.model?.provider !== pending.provider || ctx.model.id !== pending.modelId) return;
+		const last = event.context.contextEntries.filter(entry => entry.messages.length).at(-1)?.sourceEntry;
+		if (last?.type !== "message" || last.message !== pending.failure) return;
+		// Omit just this failed assistant response, as Pi does on native retry.
+		// The original input and completed tool calls/results stay in context.
+		return { entries: [...event.entries, { type: "context_edit" as const, targetId: last.id, replacement: null }], continue: true };
+	});
+
 	pi.on("agent_end", async (event: AgentEndEvent, ctx: ExtensionContext) => {
 		if (!event.messages || event.messages.length === 0) return;
 
@@ -7118,6 +7128,10 @@ export default function multiSub(pi: ExtensionAPI) {
 				tiers: effective.tiers,
 			}),
 		);
+
+		if (rotated && piWillRetryTurn(assistantMsg.errorMessage) && ctx.model) {
+			pendingRetry = { failure: lastMsg, provider: ctx.model.provider, modelId: ctx.model.id };
+		}
 
 		if (!rotated && isRateLimitError(assistantMsg.errorMessage)) {
 			const pool = ctx.model
