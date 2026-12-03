@@ -16,6 +16,8 @@ npm test      # runs every tests/*-check.mjs, last line "all checks passed"
 node tests/<name>-check.mjs   # one check
 ```
 
+`tests/auth-compat-rpc-check.mjs` spawns the real `pi` binary, so `npm test` needs `pi` on PATH.
+
 CI (`.github/workflows/test.yml`) runs `npm ci && npm test` on every pull request and push to main.
 
 ## Deploy

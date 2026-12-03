@@ -13,4 +13,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # tests/auth-compat-rpc-check.mjs spawns the real pi binary
+      - run: npm install -g @earendil-works/pi-coding-agent
       - run: npm ci && npm test
