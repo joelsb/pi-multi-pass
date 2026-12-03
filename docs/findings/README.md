@@ -1,5 +1,6 @@
 # Findings
 
+- [Expired refresh token ended the turn instead of failing over](2026-12-03-expired-refresh-token-no-failover.md)
 - [Promptless retries revisited refused accounts](2026-11-27-promptless-retry.md)
 
 - [Failover rejected a registered Codex model](2026-11-20-live-pool-catalog.md)
