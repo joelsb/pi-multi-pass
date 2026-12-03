@@ -317,6 +317,12 @@ class RuntimeHarness {
     return models.includes(modelId) ? { provider, id: modelId } : undefined;
   }
 
+  getThinkingLevel() {
+    return "medium";
+  }
+
+  setThinkingLevel() {}
+
   async setModel(model) {
     this.setModelCalls.push(`${model.provider}:${model.id}`);
     this.currentModel = model;

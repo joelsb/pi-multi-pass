@@ -96,6 +96,7 @@ async function scenario({ members, usageByProvider, startModel, fetchFails = fal
 	const handlers = new Map();
 	const notifications = [];
 	let currentModel = catalog.get(startModel);
+	let thinkingLevel = "high";
 
 	const pi = {
 		on(type, handler) {
@@ -107,7 +108,12 @@ async function scenario({ members, usageByProvider, startModel, fetchFails = fal
 		registerCommand() {},
 		async setModel(model) {
 			currentModel = model;
+			thinkingLevel = "medium"; // real pi applies the settings default thinking level on every setModel
 			return true;
+		},
+		getThinkingLevel: () => thinkingLevel,
+		setThinkingLevel(level) {
+			thinkingLevel = level;
 		},
 		sendUserMessage() {},
 	};
@@ -149,6 +155,7 @@ async function scenario({ members, usageByProvider, startModel, fetchFails = fal
 		notifications,
 		usageCalls,
 		current: () => currentModel,
+		thinking: () => thinkingLevel,
 		fail: () => emit("agent_end", {
 			type: "agent_end",
 			messages: [{
@@ -228,6 +235,24 @@ async function scenario({ members, usageByProvider, startModel, fetchFails = fal
 	assert.equal(s.current().provider, "anthropic", "last anthropic member next");
 	await s.fail();
 	assert.equal(s.current().provider, "openai-codex", "then the chain moves on to codex, as before");
+}
+
+// ── 5. An account switch keeps the session's thinking level ──
+{
+	const s = await scenario({
+		members: ["anthropic", "anthropic-2", "anthropic-3"],
+		startModel: "anthropic:claude-opus-5",
+		usageByProvider: {
+			anthropic: usage({ weeklyUsed: 57, weeklyResetInHours: 96 }),
+			"anthropic-2": usage({ weeklyUsed: 70, weeklyResetInHours: 30 }),
+			"anthropic-3": usage({ weeklyUsed: 47, weeklyResetInHours: 20 }),
+		},
+	});
+	assert.equal(s.current().provider, "anthropic-3");
+	assert.equal(s.thinking(), "high", "session-start switch keeps thinking high");
+	await s.fail();
+	assert.equal(s.current().provider, "anthropic-2");
+	assert.equal(s.thinking(), "high", "failover keeps thinking high");
 }
 
 console.log("expiring-first: all checks passed");

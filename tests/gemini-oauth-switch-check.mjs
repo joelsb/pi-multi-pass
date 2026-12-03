@@ -98,6 +98,8 @@ async function withScenario({ startModel, config = DEFAULT_CONFIG, models = FULL
 			registerCommand(name, def) {
 				commands.set(name, def);
 			},
+			getThinkingLevel: () => "medium",
+			setThinkingLevel() {},
 			async setModel(model) {
 				currentModel = model;
 				return true;
