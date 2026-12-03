@@ -7138,6 +7138,10 @@ export default function multiSub(pi: ExtensionAPI) {
 				? poolManager.getPoolForProvider(ctx.model.provider)
 				: undefined;
 			if (pool) {
+				// There is no eligible route. Pi can have a fresh retry budget
+				// after a context continuation; don't spend it on this account
+				// again. Never cancel a queued user request to stop a retry.
+				if (piWillRetryTurn(assistantMsg.errorMessage) && !ctx.hasPendingMessages?.()) ctx.abort?.();
 				const available = poolManager.getAvailableMembers(
 					pool,
 					getAuthStorage(ctx),

@@ -13,7 +13,7 @@ export default function (pi) {
 				const stream = createAssistantMessageEventStream();
 				const message = { role: "assistant", provider, api: model.api, model: model.id, content: [], timestamp: Date.now(),
 					usage: { input: 0, output: 0, totalTokens: 0, cacheRead: 0, cacheWrite: 0, cost: { ...model.cost, total: 0 } } };
-				if (provider !== "charlie") {
+				if (provider !== "charlie" || process.env.RETRY_SCENARIO === "all-refuse") {
 					stream.push({ type: "error", reason: "error", error: { ...message, stopReason: "error", errorMessage: "429 rate limit" } });
 				} else {
 					message.content.push({ type: "text", text: "answer from charlie" });
