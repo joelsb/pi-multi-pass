@@ -17,7 +17,7 @@ pi's `AgentSession.setModel` calls `_getThinkingLevelForModelSwitch`, which retu
 - Passing: same command printed `expiring-first: all checks passed`, and every `tests/*-check.mjs` exits 0.
 
 ## Status
-unverified live until an implementer spawned after deploy shows `high` after its account switch.
+proven working: the orchestrating agent saw implementer `thinking-probe-2` (2026-12-03 21:41 UTC, Mac, multi-pass f8ea0d6) log `model_change` to `openai-codex-2`, `thinking_level_change` `medium`, then `high` in the same millisecond.
 
 ## Do not undo
 Do not call `pi.setModel` directly for an account switch: it drops the session's thinking level.
