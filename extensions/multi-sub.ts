@@ -3345,9 +3345,7 @@ class PoolManager {
 					tierSourceModelId,
 					targetPool.baseProvider || member,
 				);
-				// A tier naming a model this provider does not serve must not be used:
-				// handleError bails out entirely when modelRegistry.find misses, so one
-				// typo in the table would disable failover rather than degrade it.
+				// Fall back to the configured entry model if this member lacks the tier model.
 				const tierModelUsable =
 					tierModel !== undefined &&
 					(registryRef?.find(member, tierModel) !== undefined || registryRef === undefined);
@@ -3667,8 +3665,8 @@ class PoolManager {
 	}
 
 	/**
-	 * Handle an error: if it's a rate limit and the provider is in a pool,
-	 * build an ordered failover plan, switch to the first usable candidate, and retry.
+	 * For a rate limit or rejected OAuth refresh in a pool, switch to the first
+	 * usable candidate in the ordered failover plan.
 	 * Returns true if rotation happened.
 	 */
 	async handleError(
@@ -3759,35 +3757,28 @@ class PoolManager {
 			this.recordTrace(skip.detail);
 		}
 
-		const nextCandidate = plan.candidates[0];
+		let nextCandidate: FailoverCandidate | undefined;
+		for (const candidate of plan.candidates) {
+			const model = ctx.modelRegistry.find(candidate.provider, candidate.modelId);
+			if (!model) {
+				const detail = `${candidate.provider} -> ${candidate.modelId} skipped (model missing at runtime)`;
+				ctx.ui.notify(`[pool:${candidate.poolName}] ${detail}`, "warning");
+				this.recordTrace(detail);
+				continue;
+			}
+			if (!(await setModelKeepThinking(this.pi, model))) {
+				const detail = `${candidate.provider} skipped (authentication unavailable during switch)`;
+				ctx.ui.notify(`[pool:${candidate.poolName}] ${detail}`, "warning");
+				this.recordTrace(detail);
+				continue;
+			}
+			nextCandidate = candidate;
+			break;
+		}
 		if (!nextCandidate) {
 			ctx.ui.notify(formatFailoverExhausted(pool.name, currentModel.provider), "warning");
 			ctx.ui.setStatus("multi-pass", formatFailoverStatus(null, pool.name));
 			this.recordTrace(`failover exhausted in pool ${pool.name}`);
-			return false;
-		}
-
-		const nextModel = ctx.modelRegistry.find(nextCandidate.provider, nextCandidate.modelId);
-		if (!nextModel) {
-			ctx.ui.notify(
-				`[pool:${nextCandidate.poolName}] ${nextCandidate.provider} -> ${nextCandidate.modelId} skipped (model missing at runtime); cascade exhausted; no later eligible target`,
-				"warning",
-			);
-			this.recordTrace(`${nextCandidate.provider} skipped because model ${nextCandidate.modelId} is unavailable`);
-			ctx.ui.notify(formatFailoverExhausted(pool.name, currentModel.provider), "warning");
-			ctx.ui.setStatus("multi-pass", formatFailoverStatus(null, pool.name));
-			return false;
-		}
-
-		const success = await setModelKeepThinking(this.pi, nextModel);
-		if (!success) {
-			ctx.ui.notify(
-				`[pool:${nextCandidate.poolName}] ${nextCandidate.provider} skipped (authentication unavailable during switch); cascade exhausted; no later eligible target`,
-				"warning",
-			);
-			this.recordTrace(`${nextCandidate.provider} skipped because authentication was unavailable`);
-			ctx.ui.notify(formatFailoverExhausted(pool.name, currentModel.provider), "warning");
-			ctx.ui.setStatus("multi-pass", formatFailoverStatus(null, pool.name));
 			return false;
 		}
 
@@ -3797,7 +3788,7 @@ class PoolManager {
 		}
 
 		ctx.ui.notify(
-			formatFailoverTransition(pool.name, currentModel.provider, nextCandidate),
+			formatFailoverTransition(pool.name, currentModel.provider, nextCandidate, errorMessage),
 			"info",
 		);
 		ctx.ui.setStatus("multi-pass", formatFailoverStatus(nextCandidate));
@@ -5712,11 +5703,13 @@ function formatFailoverTransition(
 	poolName: string,
 	currentProvider: string,
 	nextCandidate: Pick<FailoverCandidate, "provider" | "modelId" | "source" | "poolName" | "chainName" | "chainIndex" | "modelSource" | "tierName">,
+	errorMessage: string,
 ): string {
 	const phase = nextCandidate.source === "chain"
 		? `advancing to chain ${nextCandidate.chainName}#${(nextCandidate.chainIndex ?? 0) + 1}`
 		: `rotating within pool ${poolName}`;
-	return `[pool:${poolName}] Rate limited on ${currentProvider}; ${phase}; active ${formatFailoverTarget(nextCandidate)}`;
+	const reason = isTerminalOAuthRefreshError(errorMessage) ? "OAuth refresh rejected" : "Rate limited";
+	return `[pool:${poolName}] ${reason} on ${currentProvider}; ${phase}; active ${formatFailoverTarget(nextCandidate)}`;
 }
 
 function formatFailoverExhausted(poolName: string, currentProvider: string): string {
@@ -7079,11 +7072,21 @@ export default function multiSub(pi: ExtensionAPI) {
 		poolManager.startTurn(event.prompt, ctx.model);
 	});
 
-	// agent_end is emitted before pi 0.84.4's automatic retry settles. For an
-	// error pi retries (408/409/429/5xx) rotating is enough - AgentSession re-runs
-	// the turn with agent.continue() and enqueuing lastUserPrompt here would
-	// create one duplicate follow-up per failed account. For an error pi does not
-	// retry, handleError replays the turn itself; see piWillRetryTurn.
+	// Native retries start another low-level run. Only a selected account that
+	// has not received that run needs a context-only continuation at settlement.
+	let pendingRetry: { failure: AgentEndEvent["messages"][number]; provider: string; modelId: string } | undefined;
+	pi.on("agent_start", () => { pendingRetry = undefined; });
+	pi.on("agent_before_settle", (event, ctx) => {
+		const pending = pendingRetry;
+		pendingRetry = undefined;
+		if (!pending || event.outcome !== "error" || ctx.model?.provider !== pending.provider || ctx.model.id !== pending.modelId) return;
+		const last = event.context.contextEntries.filter(entry => entry.messages.length).at(-1)?.sourceEntry;
+		if (last?.type !== "message" || last.message !== pending.failure) return;
+		// Omit just this failed assistant response, as Pi does on native retry.
+		// The original input and completed tool calls/results stay in context.
+		return { entries: [...event.entries, { type: "context_edit" as const, targetId: last.id, replacement: null }], continue: true };
+	});
+
 	pi.on("agent_end", async (event: AgentEndEvent, ctx: ExtensionContext) => {
 		if (!event.messages || event.messages.length === 0) return;
 
@@ -7126,11 +7129,19 @@ export default function multiSub(pi: ExtensionAPI) {
 			}),
 		);
 
+		if (rotated && piWillRetryTurn(assistantMsg.errorMessage) && ctx.model) {
+			pendingRetry = { failure: lastMsg, provider: ctx.model.provider, modelId: ctx.model.id };
+		}
+
 		if (!rotated && isRateLimitError(assistantMsg.errorMessage)) {
 			const pool = ctx.model
 				? poolManager.getPoolForProvider(ctx.model.provider)
 				: undefined;
 			if (pool) {
+				// There is no eligible route. Pi can have a fresh retry budget
+				// after a context continuation; don't spend it on this account
+				// again. Never cancel a queued user request to stop a retry.
+				if (piWillRetryTurn(assistantMsg.errorMessage) && !ctx.hasPendingMessages?.()) ctx.abort?.();
 				const available = poolManager.getAvailableMembers(
 					pool,
 					getAuthStorage(ctx),
