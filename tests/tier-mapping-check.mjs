@@ -257,7 +257,7 @@ const FULL_CATALOG = [
 	assert.equal(s.current().id, "gpt-5.6-sol", "without a tiers table the chain entry decides, as before");
 	assert.equal(
 		s.statuses.at(-1),
-		"chain:all#2 | active openai-codex (gpt-5.6-sol)",
+		"switched to openai-codex (anthropic, anthropic-2 rate-limited)",
 		"the status line must not grow a suffix for configs that have no tiers",
 	);
 	console.log("  no-tiers compatibility checks passed");

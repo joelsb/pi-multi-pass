@@ -25,6 +25,8 @@
   },
   "files": [
     "extensions",
+    "lib",
+    "scripts/keepalive.mjs",
     "README.md"
   ],
   "pi": {

@@ -60,6 +60,38 @@ pi install git:github.com/hjanuschka/pi-multi-pass
 
 When one account hits a rate limit during an assistant turn, multi-pass automatically switches to the next eligible target and retries.
 
+## What failover prints
+
+Normal rotation (rate limit, skipped disabled or already-tried accounts, chain hops, in-place retries) prints no warnings.
+The footer shows one status line per turn, for example `switched to openai-codex-2 (anthropic, anthropic-2, anthropic-3 rate-limited)`; `/pool trace start` records each step.
+
+Only an account you must sign in to again is shown prominently, once, as one line naming the label and the command:
+
+```
+Claude account "dain" (anthropic) sign-in expired: run /login, pick Anthropic
+Claude account "elara" (anthropic-2) sign-in expired: run /subs login, pick elara
+```
+
+Labels come from `providerLabels` and `subscriptions[].label` in `~/.pi/agent/multi-pass.json`.
+The state is kept in `~/.pi/agent/multi-pass-auth-state.json` (no tokens), so `/subs list` shows `[sign-in expired]` until a new login or successful refresh replaces the credential.
+The raw OAuth refresh error is collapsed to one line, such as `OAuth refresh failed for anthropic: refresh token expired (invalid_grant)`.
+
+## Keep-alive and sign-in check
+
+`scripts/keepalive.mjs` refreshes every OAuth account in `~/.pi/agent/auth.json` (base providers and extra subscriptions) that was not refreshed in the last 20 hours, so idle accounts stay signed in.
+It runs headless, takes pi's own `auth.json` lock, so a running pi session never races a rotated refresh token, and never prints tokens.
+
+```bash
+node scripts/keepalive.mjs                     # one line per account: ok / expired / error
+node scripts/keepalive.mjs --max-age-hours 12  # refresh anything older than 12h
+node scripts/keepalive.mjs --notify            # also send each needs-sign-in line through telegram-axi
+node scripts/keepalive.mjs --agent-dir <dir>   # another pi agent dir (default PI_CODING_AGENT_DIR or ~/.pi/agent)
+```
+
+Exit code: `0` all fine, `1` an account needs sign-in (the same action line as above), `2` any other error.
+`--notify` runs `~/.local/bin/telegram-axi send` (override with `TELEGRAM_AXI`) with the key `multipass-signin-<provider>-<YYYY-MM-DD>`, so each account is reported at most once a day.
+It finds pi through `PI_PACKAGE_DIR`, then `pi` on `PATH`, then `npm root -g`, so a scheduler with a bare `PATH` needs one of those set.
+
 ## Commands
 
 ### `/subs` -- Subscription management
@@ -479,6 +511,7 @@ Env entries merge with saved config.
 |---|---|---|
 | `~/.pi/agent/multi-pass.json` | Global | Subscriptions + pools + chains |
 | `.pi/multi-pass.json` | Project | Pool/chain overrides + sub restrictions |
+| `~/.pi/agent/multi-pass-auth-state.json` | Global | Expired sign-ins and last keep-alive refresh per account, no tokens |
 
 ## License
 

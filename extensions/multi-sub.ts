@@ -66,6 +66,13 @@ import {
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai/oauth";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
+	clearSignInExpired,
+	formatSignInAction,
+	isSignInExpired,
+	isTerminalOAuthRefreshError as isTerminalRefreshError,
+	markSignInExpired,
+} from "../lib/auth-state.mjs";
+import {
 	Container,
 	Key,
 	SelectList,
@@ -2587,13 +2594,21 @@ const RATE_LIMIT_PATTERNS = [
 	/insufficient[_ ]credit/i,
 ];
 
-const TERMINAL_OAUTH_REFRESH_PATTERNS = [
-	/invalid[_\s-]?refresh[_\s-]?token/i,
-	/refresh token.*(?:invalid|expired|revoked)/i,
-	/(?:invalid|expired|revoked).*refresh token/i,
-];
-
-const providersRequiringReauthentication = new Set<string>();
+// Persisted in multi-pass-auth-state.json (lib/auth-state.mjs), shared with
+// scripts/keepalive.mjs, so a rejected sign-in survives restarts until the
+// stored credential changes (new login or successful refresh).
+const providersRequiringReauthentication = {
+	has(name: string): boolean {
+		return isSignInExpired(getAgentDir(), name, readStoredCredential(name));
+	},
+	/** Returns true when newly recorded, so the action line is shown once. */
+	add(name: string): boolean {
+		return markSignInExpired(getAgentDir(), name, readStoredCredential(name));
+	},
+	delete(name: string): void {
+		clearSignInExpired(getAgentDir(), name);
+	},
+};
 
 /**
  * True when the provider error means "this account cannot serve this turn, try
@@ -2604,7 +2619,16 @@ function isRateLimitError(errorMessage: string): boolean {
 }
 
 function isTerminalOAuthRefreshError(errorMessage: string): boolean {
-	return TERMINAL_OAUTH_REFRESH_PATTERNS.some((pattern) => pattern.test(errorMessage));
+	return isTerminalRefreshError(errorMessage);
+}
+
+/** One line for a dead refresh token, still matched by isTerminalOAuthRefreshError. */
+function collapseOAuthRefreshError(errorMessage: string, provider?: string): string | undefined {
+	if (!isTerminalOAuthRefreshError(errorMessage)) return undefined;
+	const who = errorMessage.match(/OAuth refresh failed for ([\w.-]+)/)?.[1] ?? provider;
+	const state = /revoked/i.test(errorMessage) ? "revoked" : /expired/i.test(errorMessage) ? "expired" : "invalid";
+	const code = errorMessage.match(/invalid_grant|invalid_refresh_token/i)?.[0];
+	return `OAuth refresh failed${who ? ` for ${who}` : ""}: refresh token ${state}${code ? ` (${code})` : ""}`;
 }
 
 /**
@@ -3524,10 +3548,6 @@ class PoolManager {
 					if (bestIdx > 0) {
 						const [moved] = plan.candidates.splice(bestIdx, 1);
 						plan.candidates.unshift(moved);
-						ctx.ui.notify(
-							`[pool:${pool.name}] quota-first: ${best} has the most remaining quota`,
-							"info",
-						);
 						this.recordTrace(`${best} ranked first by quota-first in pool ${pool.name}`);
 					}
 				}
@@ -3553,10 +3573,6 @@ class PoolManager {
 
 			const first = ordered[0];
 			if (first) {
-				ctx.ui.notify(
-					`[pool:${pool.name}] scheduled: ${first} selected by schedule priority`,
-					"info",
-				);
 				this.recordTrace(`${first} ranked first by schedule in pool ${pool.name}`);
 			}
 			return;
@@ -3579,10 +3595,6 @@ class PoolManager {
 					if (bestIdx > 0) {
 						const [moved] = plan.candidates.splice(bestIdx, 1);
 						plan.candidates.unshift(moved);
-						ctx.ui.notify(
-							`[pool:${pool.name}] custom: selector chose ${best}`,
-							"info",
-						);
 						this.recordTrace(`${best} ranked first by custom selector in pool ${pool.name}`);
 					}
 				}
@@ -3711,9 +3723,8 @@ class PoolManager {
 		) {
 			const attempt = inPlaceSpent + 1;
 			cascade.retriedInPlace.set(currentModel.provider, attempt);
-			ctx.ui.notify(
-				`[pool:${pool.name}] ${currentModel.provider} refused this request; retrying the same account in ${Math.round(inPlaceDelay / 1000)}s (attempt ${attempt} of ${inPlaceMax}) before rotating`,
-				"info",
+			this.recordTrace(
+				`${currentModel.provider} refused this request; retrying the same account in ${Math.round(inPlaceDelay / 1000)}s (attempt ${attempt} of ${inPlaceMax}) before rotating`,
 			);
 			ctx.ui.setStatus(
 				"multi-pass",
@@ -3726,6 +3737,11 @@ class PoolManager {
 
 		// Mark current as exhausted before planning the cascade.
 		this.markExhausted(currentModel.provider, errorMessage);
+		cascade.failures ??= new Map();
+		cascade.failures.set(
+			currentModel.provider,
+			isTerminalOAuthRefreshError(errorMessage) ? "sign-in expired" : "rate-limited",
+		);
 
 		const plan = this.buildFailoverPlan(
 			currentModel,
@@ -3748,12 +3764,9 @@ class PoolManager {
 			lastUserPrompt,
 		);
 
-		const continuation = formatFailoverContinuation(plan.candidates[0]);
+		// Normal rotation is not a warning: skips and hops go to the routing
+		// trace (/pool trace), and the turn gets one status line at the end.
 		for (const skip of plan.skips) {
-			ctx.ui.notify(
-				`[pool:${skip.poolName}] ${skip.detail}; ${continuation}`,
-				"warning",
-			);
 			this.recordTrace(skip.detail);
 		}
 
@@ -3761,15 +3774,11 @@ class PoolManager {
 		for (const candidate of plan.candidates) {
 			const model = ctx.modelRegistry.find(candidate.provider, candidate.modelId);
 			if (!model) {
-				const detail = `${candidate.provider} -> ${candidate.modelId} skipped (model missing at runtime)`;
-				ctx.ui.notify(`[pool:${candidate.poolName}] ${detail}`, "warning");
-				this.recordTrace(detail);
+				this.recordTrace(`${candidate.provider} -> ${candidate.modelId} skipped (model missing at runtime)`);
 				continue;
 			}
 			if (!(await setModelKeepThinking(this.pi, model))) {
-				const detail = `${candidate.provider} skipped (authentication unavailable during switch)`;
-				ctx.ui.notify(`[pool:${candidate.poolName}] ${detail}`, "warning");
-				this.recordTrace(detail);
+				this.recordTrace(`${candidate.provider} skipped (authentication unavailable during switch)`);
 				continue;
 			}
 			nextCandidate = candidate;
@@ -3787,11 +3796,8 @@ class PoolManager {
 			cascade.visitedChainIndexes.add(nextCandidate.chainIndex);
 		}
 
-		ctx.ui.notify(
-			formatFailoverTransition(pool.name, currentModel.provider, nextCandidate, errorMessage),
-			"info",
-		);
-		ctx.ui.setStatus("multi-pass", formatFailoverStatus(nextCandidate));
+		this.recordTrace(formatFailoverTransition(pool.name, currentModel.provider, nextCandidate, errorMessage));
+		ctx.ui.setStatus("multi-pass", formatFailoverSummary(nextCandidate, cascade.failures));
 		const route = nextCandidate.source === "chain"
 			? `chain ${nextCandidate.chainName}#${(nextCandidate.chainIndex ?? 0) + 1}`
 			: `pool ${nextCandidate.poolName} (${pool.strategy || "round-robin"})`;
@@ -3856,7 +3862,7 @@ function formatSubscriptionMeta(
 	const name = subProviderName(entry);
 	const hasAuth = authStorage.hasAuth(name);
 	const status = providersRequiringReauthentication.has(name)
-		? "[reauthentication required]"
+		? "[sign-in expired]"
 		: hasAuth
 			? "[logged in]"
 			: "[not logged in]";
@@ -4361,7 +4367,7 @@ async function handleSubsLogin(ctx: ExtensionCommandContext): Promise<void> {
 				value: name,
 				label: subDisplayName(entry),
 				description: providersRequiringReauthentication.has(name)
-					? "reauthentication required"
+					? "sign-in expired; re-authenticate"
 					: hasAuth
 						? "logged in; re-authenticate"
 						: "not logged in",
@@ -4444,7 +4450,7 @@ async function handleSubsStatus(ctx: ExtensionCommandContext): Promise<void> {
 
 		let status: string;
 		if (providersRequiringReauthentication.has(name)) {
-			status = "reauthentication required (use /subs login)";
+			status = "sign-in expired (use /subs login)";
 		} else if (!hasAuth) {
 			status = "not logged in";
 		} else if (cred?.type === "oauth") {
@@ -5612,6 +5618,8 @@ interface FailoverCascadeState {
 	 * reaches retryInPlaceAttempts(), the next failure rotates.
 	 */
 	retriedInPlace: Map<string, number>;
+	/** Accounts that failed this turn, with why, for the one-line status summary. */
+	failures?: Map<string, string>;
 	/** Model that started this turn's cascade, so multi-hop tier mapping does not drift. */
 	originModel?: { baseProvider: string; modelId: string };
 }
@@ -5687,18 +5695,6 @@ function formatFailoverStatus(
 	return `${scope} | active ${formatFailoverTarget(candidate)}`;
 }
 
-function formatFailoverContinuation(
-	nextCandidate: Pick<FailoverCandidate, "provider" | "modelId" | "source" | "poolName" | "chainName" | "chainIndex" | "modelSource" | "tierName"> | undefined,
-): string {
-	if (!nextCandidate) {
-		return "cascade exhausted; no later eligible target";
-	}
-	const phase = nextCandidate.source === "chain"
-		? `continuing forward to chain ${nextCandidate.chainName}#${(nextCandidate.chainIndex ?? 0) + 1}`
-		: `continuing within pool ${nextCandidate.poolName}`;
-	return `${phase} -> ${formatFailoverTarget(nextCandidate)}`;
-}
-
 function formatFailoverTransition(
 	poolName: string,
 	currentProvider: string,
@@ -5710,6 +5706,23 @@ function formatFailoverTransition(
 		: `rotating within pool ${poolName}`;
 	const reason = isTerminalOAuthRefreshError(errorMessage) ? "OAuth refresh rejected" : "Rate limited";
 	return `[pool:${poolName}] ${reason} on ${currentProvider}; ${phase}; active ${formatFailoverTarget(nextCandidate)}`;
+}
+
+/** One dim status line per turn: "switched to X (a, b rate-limited; c sign-in expired)". */
+function formatFailoverSummary(
+	active: Pick<FailoverCandidate, "provider" | "modelSource" | "tierName">,
+	failures: Map<string, string> | undefined,
+): string {
+	const byReason = new Map<string, string[]>();
+	for (const [provider, reason] of failures ?? []) {
+		byReason.set(reason, [...(byReason.get(reason) ?? []), provider]);
+	}
+	const why = [...byReason].map(([reason, providers]) => `${providers.join(", ")} ${reason}`).join("; ");
+	const source = active.modelSource === "tier" && active.tierName
+		? ` [tier: ${active.tierName}]`
+		: active.modelSource === "chain-default" ? " [chain default]" : "";
+	const target = `${active.provider}${source}`;
+	return why ? `switched to ${target} (${why})` : `switched to ${target}`;
 }
 
 function formatFailoverExhausted(poolName: string, currentProvider: string): string {
@@ -7087,6 +7100,16 @@ export default function multiSub(pi: ExtensionAPI) {
 		return { entries: [...event.entries, { type: "context_edit" as const, targetId: last.id, replacement: null }], continue: true };
 	});
 
+	// A rejected OAuth refresh arrives as URL, response body and stack. Collapse
+	// it to one line; agent_end shows the action line Joel needs.
+	pi.on("message_end", (event) => {
+		const message = event.message as { role?: string; stopReason?: string; errorMessage?: string; provider?: string };
+		if (message.role !== "assistant" || message.stopReason !== "error" || !message.errorMessage) return;
+		const short = collapseOAuthRefreshError(message.errorMessage, message.provider);
+		if (!short || short === message.errorMessage) return;
+		return { message: { ...event.message, errorMessage: short } as typeof event.message };
+	});
+
 	pi.on("agent_end", async (event: AgentEndEvent, ctx: ExtensionContext) => {
 		if (!event.messages || event.messages.length === 0) return;
 
@@ -7105,14 +7128,11 @@ export default function multiSub(pi: ExtensionAPI) {
 		if (
 			providerName &&
 			isTerminalOAuthRefreshError(assistantMsg.errorMessage) &&
-			effective.subscriptions.some((entry) => subProviderName(entry) === providerName) &&
-			getAuthStorage(ctx).get(providerName)?.type === "oauth"
+			getAuthStorage(ctx).get(providerName)?.type === "oauth" &&
+			providersRequiringReauthentication.add(providerName)
 		) {
-			providersRequiringReauthentication.add(providerName);
-			ctx.ui.notify(
-				`${getProviderDisplayName(providerName, effective.subscriptions)} needs reauthentication. Run /subs login to replace the rejected credential.`,
-				"warning",
-			);
+			// The only line normal failover shows prominently: Joel must act.
+			ctx.ui.notify(formatSignInAction(providerName, effective), "warning");
 		}
 
 		const rotated = await poolManager.handleError(
@@ -7141,17 +7161,8 @@ export default function multiSub(pi: ExtensionAPI) {
 				// There is no eligible route. Pi can have a fresh retry budget
 				// after a context continuation; don't spend it on this account
 				// again. Never cancel a queued user request to stop a retry.
+				// handleError already printed the one "Failover exhausted" line.
 				if (piWillRetryTurn(assistantMsg.errorMessage) && !ctx.hasPendingMessages?.()) ctx.abort?.();
-				const available = poolManager.getAvailableMembers(
-					pool,
-					getAuthStorage(ctx),
-				);
-				if (available.length === 0) {
-					ctx.ui.notify(
-						`[pool:${pool.name}] All members rate limited. Try again in a few minutes.`,
-						"warning",
-					);
-				}
 			}
 		}
 	});

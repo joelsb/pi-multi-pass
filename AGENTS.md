@@ -1,7 +1,7 @@
 # pi-multi-pass
 
 Joel's fork of `hjanuschka/pi-multi-pass`: the pi extension that rotates and fails over between several OAuth accounts per provider.
-All logic lives in `extensions/multi-sub.ts`.
+Extension logic lives in `extensions/multi-sub.ts`; sign-in state and the action line shared with the headless keep-alive (`scripts/keepalive.mjs`) live in `lib/auth-state.mjs`, plain JS so both load it.
 
 ## Non-negotiables
 
@@ -16,7 +16,7 @@ npm test      # runs every tests/*-check.mjs, last line "all checks passed"
 node tests/<name>-check.mjs   # one check
 ```
 
-`tests/auth-compat-rpc-check.mjs` spawns the real `pi` binary, so `npm test` needs `pi` on PATH.
+`tests/auth-compat-rpc-check.mjs` spawns the real `pi` binary and `tests/keepalive-check.mjs` loads pi's own auth.json lock from its install, so `npm test` needs `pi` on PATH.
 
 CI (`.github/workflows/test.yml`) runs `npm ci && npm test` on every pull request and push to main.
 

@@ -112,6 +112,7 @@ const pi = {
 multiSub(pi);
 
 const notifications = [];
+const statuses = [];
 const modelRegistry = {
 	find(provider, modelId) {
 		return models.get(`${provider}:${modelId}`);
@@ -137,7 +138,9 @@ const ctx = {
 		notify(message, level) {
 			notifications.push({ message, level });
 		},
-		setStatus() {},
+		setStatus(_key, value) {
+			statuses.push(value);
+		},
 	},
 };
 
@@ -257,8 +260,8 @@ for (let attempt = 1; attempt <= 3; attempt++) {
 		"a blip must never reach the shared ledger",
 	);
 	assert.ok(
-		notifications.some((n) => n.message.includes(`attempt ${attempt} of 3`)),
-		`the user must be told this is attempt ${attempt} of 3`,
+		statuses.at(-1)?.endsWith(`${attempt}/3`),
+		`the status line must show this is attempt ${attempt} of 3`,
 	);
 	await replayTurn();
 }
@@ -294,7 +297,7 @@ assert.equal(
 assert.equal(currentModel.provider, "anthropic-3", "onto the next live account");
 assert.equal(injectedUserMessages.length, 5, "exactly one replay, on the account it rotated to");
 assert.equal(
-	notifications.filter((n) => n.message.includes("retrying the same account")).length,
+	statuses.filter((value) => value?.includes("| retrying ")).length,
 	3,
 	"still only the three 400 retries - the cap must add none",
 );
@@ -314,7 +317,7 @@ assert.equal(
 );
 assert.equal(currentModel.provider, "openai-codex");
 assert.equal(
-	notifications.filter((n) => n.message.includes("retrying the same account")).length,
+	statuses.filter((value) => value?.includes("| retrying ")).length,
 	3,
 	"and the 429 must add no in-place retry either",
 );
