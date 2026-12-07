@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 // Headless keep-alive: fixtures only, never the real auth.json or a real OAuth endpoint.
 const script = fileURLToPath(new URL("../scripts/keepalive.mjs", import.meta.url));
-const { runKeepalive } = await import(script);
+const { runKeepalive, NoRefreshFlowError } = await import(script);
 const HOUR = 3_600_000;
 const NOW = Date.parse("2026-12-07T12:00:00Z");
 
@@ -96,6 +96,19 @@ const readAuth = (dir) => JSON.parse(readFileSync(join(dir, "auth.json"), "utf-8
 	assert.equal(readFileSync(sent, "utf-8"),
 		'send --key multipass-signin-omen-anthropic-2-2026-12-07 --message [omen] Claude account "elara" (anthropic-2) sign-in expired: run /subs login, pick elara\n');
 	console.log("rejected refresh: action line, exit 1, persisted state, one keyed notify");
+}
+
+// 4b. A provider with no refresh flow (e.g. Google) is skipped, not an error.
+{
+	const dir = fixture({ "google-gemini-cli": oauth("secret-g1", NOW) });
+	const lines = [];
+	const code = await runKeepalive({
+		agentDir: dir, now: () => NOW, out: (line) => lines.push(line),
+		refresh: async (base) => { throw new NoRefreshFlowError(base); },
+	});
+	assert.deepEqual(lines, ["skip     Gemini account google-gemini-cli: skipped, no refresh flow"]);
+	assert.equal(code, 0, "a provider pi cannot refresh is not a failure");
+	console.log("no refresh flow: skipped, exit 0");
 }
 
 // 5. Concurrency: two keep-alive processes and pi's own refresh path race on one

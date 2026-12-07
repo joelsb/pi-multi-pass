@@ -82,12 +82,13 @@ The raw OAuth refresh error is collapsed to one line, such as `OAuth refresh fai
 It runs headless, takes pi's own `auth.json` lock, so a running pi session never races a rotated refresh token, and never prints tokens.
 
 ```bash
-node scripts/keepalive.mjs                     # one line per account: ok / expired / error
+node scripts/keepalive.mjs                     # one line per account: ok / skip / expired / error
 node scripts/keepalive.mjs --max-age-hours 12  # refresh anything older than 12h
 node scripts/keepalive.mjs --notify            # also send each needs-sign-in line through telegram-axi
 node scripts/keepalive.mjs --agent-dir <dir>   # another pi agent dir (default PI_CODING_AGENT_DIR or ~/.pi/agent)
 ```
 
+An account pi has no refresh flow for (such as Google) prints `skip` and does not change the exit code.
 Exit code: `0` all fine, `1` an account needs sign-in (the same action line as above), `2` any other error.
 `--notify` runs `~/.local/bin/telegram-axi send` (override with `TELEGRAM_AXI`) with the message prefixed by the short hostname (`[omen] Claude account ...`) and the key `multipass-signin-<host>-<provider>-<YYYY-MM-DD>`, so each account on each machine is reported at most once a day.
 It finds pi through `PI_PACKAGE_DIR`, then `pi` on `PATH`, then `npm root -g`, so a scheduler with a bare `PATH` needs one of those set.

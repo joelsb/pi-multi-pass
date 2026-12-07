@@ -24,6 +24,14 @@ import {
 } from "../lib/auth-state.mjs";
 
 const HOUR = 3_600_000;
+
+/** pi has no refresh flow for this provider (Google, or one another extension registers). */
+export class NoRefreshFlowError extends Error {
+	constructor(base) {
+		super(`no OAuth refresh flow for ${base}`);
+		this.name = "NoRefreshFlowError";
+	}
+}
 const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 
 /** pi's install directory: PI_PACKAGE_DIR, then the `pi` on PATH, then `npm root -g`. */
@@ -69,7 +77,7 @@ async function piRefresher() {
 	const { builtinProviders } = await importFrom(piAi, "dist/providers/all.js");
 	return async (base, credential) => {
 		const flow = builtinProviders().find((provider) => provider.id === base)?.auth?.oauth;
-		if (!flow?.refresh) throw new Error(`no OAuth refresh flow for ${base}`);
+		if (!flow?.refresh) throw new NoRefreshFlowError(base);
 		return flow.refresh({ ...credential, type: "oauth" }, AbortSignal.timeout(15_000));
 	};
 }
@@ -156,6 +164,10 @@ export async function runKeepalive({
 			recordRefresh(agentDir, provider, outcome.credential, now());
 			out(`${pad("ok")}${name}: ${outcome.status === "refreshed" ? "refreshed" : "refreshed by another process"}`);
 		} catch (error) {
+			if (error instanceof NoRefreshFlowError) {
+				out(`${pad("skip")}${name}: skipped, no refresh flow`);
+				continue;
+			}
 			const message = error instanceof Error ? `${error.message} ${error.cause instanceof Error ? error.cause.message : ""}` : String(error);
 			if (isTerminalOAuthRefreshError(message)) {
 				markSignInExpired(agentDir, provider, seen, now());
