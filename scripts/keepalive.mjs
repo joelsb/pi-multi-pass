@@ -10,7 +10,7 @@
 // Never prints tokens.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -103,6 +103,7 @@ export async function runKeepalive({
 	backend,
 	notify = false,
 	telegramAxi = process.env.TELEGRAM_AXI || join(homedir(), ".local", "bin", "telegram-axi"),
+	host = hostname(),
 } = {}) {
 	const authPath = join(agentDir, "auth.json");
 	if (!existsSync(authPath)) {
@@ -169,9 +170,12 @@ export async function runKeepalive({
 
 	if (notify) {
 		const day = new Date(now()).toISOString().slice(0, 10);
+		// Each machine has its own auth.json: name it so Joel knows where to sign in.
+		const shortHost = host.split(".")[0].replace(/[^A-Za-z0-9_-]/g, "-") || "host";
 		for (const provider of needsSignIn) {
 			const result = spawnSync(telegramAxi, [
-				"send", "--key", `multipass-signin-${provider}-${day}`, "--message", formatSignInAction(provider, config),
+				"send", "--key", `multipass-signin-${shortHost}-${provider}-${day}`,
+				"--message", `[${shortHost}] ${formatSignInAction(provider, config)}`,
 			], { encoding: "utf-8" });
 			if (result.status !== 0) {
 				errors++;

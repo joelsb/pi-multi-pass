@@ -89,7 +89,7 @@ node scripts/keepalive.mjs --agent-dir <dir>   # another pi agent dir (default P
 ```
 
 Exit code: `0` all fine, `1` an account needs sign-in (the same action line as above), `2` any other error.
-`--notify` runs `~/.local/bin/telegram-axi send` (override with `TELEGRAM_AXI`) with the key `multipass-signin-<provider>-<YYYY-MM-DD>`, so each account is reported at most once a day.
+`--notify` runs `~/.local/bin/telegram-axi send` (override with `TELEGRAM_AXI`) with the message prefixed by the short hostname (`[omen] Claude account ...`) and the key `multipass-signin-<host>-<provider>-<YYYY-MM-DD>`, so each account on each machine is reported at most once a day.
 It finds pi through `PI_PACKAGE_DIR`, then `pi` on `PATH`, then `npm root -g`, so a scheduler with a bare `PATH` needs one of those set.
 
 ## Commands

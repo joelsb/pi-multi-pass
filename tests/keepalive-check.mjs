@@ -90,11 +90,11 @@ const readAuth = (dir) => JSON.parse(readFileSync(join(dir, "auth.json"), "utf-8
 	writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${sent}'\n`);
 	chmodSync(fake, 0o755);
 	await runKeepalive({
-		agentDir: dir, now: () => NOW, out: () => {}, notify: true, telegramAxi: fake,
+		agentDir: dir, now: () => NOW, out: () => {}, notify: true, telegramAxi: fake, host: "omen.tail",
 		refresh: async () => { throw new Error("must not retry a credential already rejected"); },
 	});
 	assert.equal(readFileSync(sent, "utf-8"),
-		'send --key multipass-signin-anthropic-2-2026-12-07 --message Claude account "elara" (anthropic-2) sign-in expired: run /subs login, pick elara\n');
+		'send --key multipass-signin-omen-anthropic-2-2026-12-07 --message [omen] Claude account "elara" (anthropic-2) sign-in expired: run /subs login, pick elara\n');
 	console.log("rejected refresh: action line, exit 1, persisted state, one keyed notify");
 }
 
