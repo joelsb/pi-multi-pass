@@ -67,6 +67,7 @@ import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-a
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	clearSignInExpired,
+	formatLoginCommand,
 	formatSignInAction,
 	isSignInExpired,
 	isTerminalOAuthRefreshError as isTerminalRefreshError,
@@ -3766,8 +3767,13 @@ class PoolManager {
 
 		// Normal rotation is not a warning: skips and hops go to the routing
 		// trace (/pool trace), and the turn gets one status line at the end.
+		// Reasons Joel must fix are kept for the exhausted line.
+		const labels = loadEffectiveConfig(ctx.cwd);
+		const actions: string[] = [];
 		for (const skip of plan.skips) {
 			this.recordTrace(skip.detail);
+			const action = formatSkipAction(skip, labels);
+			if (action) actions.push(action);
 		}
 
 		let nextCandidate: FailoverCandidate | undefined;
@@ -3775,17 +3781,19 @@ class PoolManager {
 			const model = ctx.modelRegistry.find(candidate.provider, candidate.modelId);
 			if (!model) {
 				this.recordTrace(`${candidate.provider} -> ${candidate.modelId} skipped (model missing at runtime)`);
+				actions.push(`${candidate.provider} has no model ${candidate.modelId} (fix the model in /pool chain)`);
 				continue;
 			}
 			if (!(await setModelKeepThinking(this.pi, model))) {
 				this.recordTrace(`${candidate.provider} skipped (authentication unavailable during switch)`);
+				actions.push(`${candidate.provider} not signed in (${formatLoginCommand(candidate.provider, labels)})`);
 				continue;
 			}
 			nextCandidate = candidate;
 			break;
 		}
 		if (!nextCandidate) {
-			ctx.ui.notify(formatFailoverExhausted(pool.name, currentModel.provider), "warning");
+			ctx.ui.notify(formatFailoverExhausted(pool.name, currentModel.provider, actions), "warning");
 			ctx.ui.setStatus("multi-pass", formatFailoverStatus(null, pool.name));
 			this.recordTrace(`failover exhausted in pool ${pool.name}`);
 			return false;
@@ -5725,8 +5733,36 @@ function formatFailoverSummary(
 	return why ? `switched to ${target} (${why})` : `switched to ${target}`;
 }
 
-function formatFailoverExhausted(poolName: string, currentProvider: string): string {
-	return `[pool:${poolName}] Failover exhausted after ${currentProvider}; no eligible target remained in this cascade.`;
+function formatFailoverExhausted(poolName: string, currentProvider: string, actions: string[] = []): string {
+	const unique = [...new Set(actions)];
+	return unique.length > 0
+		? `[pool:${poolName}] Failover exhausted after ${currentProvider}: ${unique.join("; ")}`
+		: `[pool:${poolName}] Failover exhausted after ${currentProvider}; no eligible target remained in this cascade.`;
+}
+
+/** A skip Joel must fix, with its command; routine skips (cooldown, already tried) return undefined. */
+function formatSkipAction(
+	skip: FailoverSkip,
+	config: { subscriptions: SubEntry[]; providerLabels?: Record<string, string> },
+): string | undefined {
+	const provider = skip.detail.split(" ")[0];
+	const entry = skip.detail.replace(/ skipped .*$/, "");
+	switch (skip.reason) {
+		case "no-auth":
+			return `${provider} not signed in (${formatLoginCommand(provider, config)})`;
+		case "disabled-member":
+			return `${provider} disabled (run /pool enable ${provider})`;
+		case "disabled-entry":
+			return `chain entry ${entry} disabled (enable it in /pool chain)`;
+		case "disabled-pool":
+			return `pool ${skip.poolName} disabled (run /pool toggle)`;
+		case "missing-pool":
+			return `chain entry ${entry}: pool missing (fix it in /pool chain or /pool create)`;
+		case "unavailable-model":
+			return `chain entry ${entry}: ${skip.detail.match(/skipped \((.*)\)$/)?.[1] ?? "model unavailable"} (fix it in /pool chain)`;
+		default:
+			return undefined;
+	}
 }
 
 function classifyPoolMemberSkip(

@@ -45,7 +45,7 @@ const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
 	"@earendil-works/pi-tui": stub("pi-tui"),
 } });
 
-async function session(startProvider = "anthropic") {
+async function session(startProvider = "anthropic", { noAuth = [] } = {}) {
 	const { default: multiSub } = await jiti.import("../extensions/multi-sub.ts");
 	const models = ["anthropic", "anthropic-2", "anthropic-3"].map((provider) => ({ provider, id: "claude-opus-5" }))
 		.concat(["openai-codex", "openai-codex-2"].map((provider) => ({ provider, id: "gpt-5.6-sol" })));
@@ -63,7 +63,7 @@ async function session(startProvider = "anthropic") {
 		modelRegistry: {
 			getAll: () => models,
 			find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
-			getProviderAuthStatus: () => ({ configured: true, source: "stored" }),
+			getProviderAuthStatus: (provider) => ({ configured: !noAuth.includes(provider), source: "stored" }),
 			refresh() {},
 		},
 		ui: {
@@ -160,4 +160,21 @@ const expired = (provider) =>
 	assert.equal(result.message.role, "assistant");
 	console.log("raw OAuth refresh error collapsed to one line");
 }
+// 6. Exhausted: the one line names each reason Joel must fix, with its command;
+// routine reasons (rate-limited, already attempted) stay out.
+{
+	writeAuth();
+	rmSync(join(dir, "multi-pass-auth-state.json"), { force: true });
+	rmSync(join(dir, "multi-pass-exhausted.json"), { force: true });
+	const s = await session("anthropic", { noAuth: ["anthropic-3", "openai-codex-2"] });
+	await s.emit("before_agent_start", { prompt: "task six" });
+	await s.fail("429 rate_limit_error: Rate limited");
+	await s.fail("429 rate_limit_error: Rate limited");
+	assert.equal(s.current.provider, "anthropic-2");
+	assert.deepEqual(loud(s.notices).map((n) => n.message), [
+		"[pool:anthropic] Failover exhausted after anthropic-2: anthropic-3 not signed in (run /subs login, pick Anthropic (Claude Pro/Max) #3); openai-codex disabled (run /pool enable openai-codex); openai-codex-2 not signed in (run /subs login, pick dain)",
+	]);
+	console.log("exhausted: one line with each action-required reason and its command");
+}
+
 console.log("quiet output checks passed");
