@@ -160,3 +160,4 @@ const expired = (provider) =>
 	assert.equal(result.message.role, "assistant");
 	console.log("raw OAuth refresh error collapsed to one line");
 }
+console.log("quiet output checks passed");
