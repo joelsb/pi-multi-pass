@@ -85,16 +85,16 @@ const missing = await run({ missing: ["anthropic-2"] });
 assert.equal(missing.current.provider, "openai-codex", missing.notices.at(-1));
 assert.deepEqual(missing.switches, ["openai-codex"]);
 assert.deepEqual(missing.messages, [{ content: "continue my task", options: { deliverAs: "followUp" } }]);
-assert.ok(missing.notices.some((n) => n.includes("model missing at runtime")));
 assert.ok(!missing.notices.some((n) => n.includes("exhausted")));
+assert.equal(missing.statuses.at(-1), "switched to openai-codex (anthropic sign-in expired)");
 console.log("missing in-pool model: switched to openai-codex and queued one follow-up");
 
 const refused = await run({ refused: ["anthropic-2"] });
 assert.deepEqual(refused.switches, ["anthropic-2", "openai-codex"], "try the in-pool account before the chain account");
 assert.equal(refused.current.provider, "openai-codex");
 assert.deepEqual(refused.messages, [{ content: "continue my task", options: { deliverAs: "followUp" } }]);
-assert.ok(refused.notices.some((n) => n.includes("anthropic-2 skipped (authentication unavailable during switch)")));
+assert.equal(refused.statuses.at(-1), "switched to openai-codex (anthropic sign-in expired)");
 console.log("refused in-pool switch: tried anthropic-2 then openai-codex, one follow-up");
 
-assert.equal(refused.notices.at(-1), "[pool:primary] OAuth refresh rejected on anthropic; advancing to chain all#2; active openai-codex (gpt-5.6-sol)");
-console.log("invalid grant: transition reports rejected OAuth refresh, not a rate limit");
+assert.deepEqual(refused.notices, [], "no auth.json credential here, so no sign-in action line; rotation itself is silent");
+console.log("invalid grant: status reports the expired sign-in, not a rate limit");

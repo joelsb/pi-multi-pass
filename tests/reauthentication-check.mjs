@@ -9,14 +9,14 @@ const source = await readFile(
 
 assert.match(source, /function isTerminalOAuthRefreshError\(errorMessage: string\)/);
 assert.match(source, /providersRequiringReauthentication\.add\(providerName\)/);
-assert.match(source, /\[reauthentication required\]/);
+assert.match(source, /\[sign-in expired\]/);
 assert.match(
 	source,
 	/return !authStorage\.hasAuth\(name\) \|\| authStorage\.get\(name\)\?\.type === "oauth";/,
 );
 assert.match(source, /label: "re-authenticate"/);
 assert.match(source, /await authStorage\.logout\(selectedProviderName\)/);
-assert.match(source, /needs reauthentication\. Run \/subs login/);
+assert.match(source, /formatSignInAction\(providerName, effective\)/);
 
 const terminalRefreshPatterns = [
 	/invalid[_\s-]?refresh[_\s-]?token/i,

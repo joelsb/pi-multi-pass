@@ -175,12 +175,8 @@ assert.deepEqual(
 	[],
 	"account/provider failover must rely on pi's retry of the current turn, not enqueue the original prompt as steering or follow-up",
 );
-assert.equal(
-	notifications.filter((entry) => entry.level === "info" && entry.message.includes("Rate limited")).length,
-	2,
-);
-assert.ok(notifications.some(({ message }) => message.includes("invalid model: gpt-5.6-sol unavailable for codex")));
-assert.equal(statuses.at(-1), "chain:all#3 | active openai-codex (gpt-6.2-astra)");
+assert.deepEqual(notifications, [], "normal rotation prints no notices");
+assert.equal(statuses.at(-1), "switched to openai-codex (anthropic, anthropic-2 rate-limited)");
 console.log(`After two Anthropic 429s: ${currentModel.provider}/${currentModel.id}`);
 
 console.log("failover turn integrity checks passed");
