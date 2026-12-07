@@ -119,7 +119,7 @@ assert.equal(auth.get("nope"), undefined);
 
 // set persists the raw OAuth credential under the selected cloned provider,
 // preserving every other provider, then refreshes exactly that provider.
-auth.set("anthropic-2", {
+await auth.set("anthropic-2", {
 	type: "oauth",
 	access: "new-a-tok",
 	refresh: "new-a-ref",
@@ -131,7 +131,7 @@ assert.equal(afterSet.anthropic.access, "a-tok", "set must preserve other provid
 assert.deepEqual(refreshCalls.at(-1), { providers: ["anthropic-2"] }, "set must refresh that provider");
 
 // logout removes exactly one provider and asks the registry to refresh it.
-auth.logout("anthropic-2");
+await auth.logout("anthropic-2");
 const after = JSON.parse(readFileSync(authPath, "utf-8"));
 assert.equal("anthropic-2" in after, false, "logout must delete the provider entry");
 assert.equal("anthropic" in after, true, "logout must not touch other providers");
@@ -140,7 +140,7 @@ assert.deepEqual(refreshCalls.at(-1), { providers: ["anthropic-2"] }, "logout mu
 
 // logout on an absent provider is a no-op, not a crash or a rewrite.
 const before = readFileSync(authPath, "utf-8");
-auth.logout("not-there");
+await auth.logout("not-there");
 assert.equal(readFileSync(authPath, "utf-8"), before, "logout of an unknown provider must be a no-op");
 
 // When the registry exposes ModelRuntime (pi 0.84+), logout goes through it,

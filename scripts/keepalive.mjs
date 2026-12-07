@@ -8,20 +8,24 @@
 // running pi session never races a rotated refresh token. One line per
 // account; exit 1 when any account needs sign-in, 2 on any other error.
 // Never prints tokens.
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+	findPiPackageDir,
 	formatSignInAction,
 	isSignInExpired,
 	isTerminalOAuthRefreshError,
 	markSignInExpired,
 	readAuthState,
 	readConfig,
+	piAuthBackend,
 	recordRefresh,
 } from "../lib/auth-state.mjs";
+
+export { findPiPackageDir };
 
 const HOUR = 3_600_000;
 
@@ -32,40 +36,9 @@ export class NoRefreshFlowError extends Error {
 		this.name = "NoRefreshFlowError";
 	}
 }
-const PI_PACKAGE = "@earendil-works/pi-coding-agent";
-
-/** pi's install directory: PI_PACKAGE_DIR, then the `pi` on PATH, then `npm root -g`. */
-export function findPiPackageDir() {
-	const candidates = [];
-	if (process.env.PI_PACKAGE_DIR) candidates.push(process.env.PI_PACKAGE_DIR);
-	const which = spawnSync("sh", ["-c", "command -v pi"], { encoding: "utf-8" });
-	if (which.status === 0 && which.stdout.trim()) {
-		let dir = dirname(realpathSync(which.stdout.trim()));
-		for (let i = 0; i < 6; i++, dir = dirname(dir)) candidates.push(dir);
-	}
-	try {
-		candidates.push(join(execFileSync("npm", ["root", "-g"], { encoding: "utf-8" }).trim(), PI_PACKAGE));
-	} catch {
-		// npm not on PATH
-	}
-	for (const dir of candidates) {
-		try {
-			if (JSON.parse(readFileSync(join(dir, "package.json"), "utf-8")).name === PI_PACKAGE) return dir;
-		} catch {
-			// not this one
-		}
-	}
-	throw new Error(`cannot find ${PI_PACKAGE}; set PI_PACKAGE_DIR to its install directory`);
-}
 
 async function importFrom(dir, relative) {
 	return import(pathToFileURL(join(dir, relative)).href);
-}
-
-/** pi's own auth.json lock, the one its runtime refreshes under. */
-async function piAuthBackend(authPath) {
-	const { FileAuthStorageBackend } = await importFrom(findPiPackageDir(), "dist/core/auth-storage.js");
-	return new FileAuthStorageBackend(authPath);
 }
 
 async function piRefresher() {

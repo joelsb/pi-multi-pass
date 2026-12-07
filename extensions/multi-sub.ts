@@ -72,6 +72,7 @@ import {
 	isSignInExpired,
 	isTerminalOAuthRefreshError as isTerminalRefreshError,
 	markSignInExpired,
+	updateAuthJson,
 } from "../lib/auth-state.mjs";
 import {
 	Container,
@@ -401,22 +402,12 @@ interface AuthStorageEntry {
 interface AuthCompat {
 	hasAuth(provider: string): boolean;
 	get(provider: string): AuthStorageEntry | undefined;
-	set(provider: string, credential: AuthStorageEntry): void;
+	set(provider: string, credential: AuthStorageEntry): Promise<void>;
 	logout(provider: string): Promise<void>;
 }
 
 function authJsonPath(): string {
 	return join(getAgentDir(), "auth.json");
-}
-
-function readAuthJson(): Record<string, unknown> {
-	try {
-		const raw = readFileSync(authJsonPath(), "utf-8").replace(/^\uFEFF/, "");
-		const parsed = JSON.parse(raw) as unknown;
-		return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-	} catch {
-		return {};
-	}
 }
 
 function createAuthCompat(modelRegistry: ExtensionContext["modelRegistry"]): AuthCompat {
@@ -432,24 +423,21 @@ function createAuthCompat(modelRegistry: ExtensionContext["modelRegistry"]): Aut
 		get(provider: string): AuthStorageEntry | undefined {
 			return readStoredCredential(provider) as AuthStorageEntry | undefined;
 		},
-		set(provider: string, credential: AuthStorageEntry): void {
-			const data = readAuthJson();
-			data[provider] = credential;
-			writeFileSync(authJsonPath(), JSON.stringify(data, null, 2), { mode: 0o600 });
+		// Written under pi's auth.json lock, so a concurrent refresh of another
+		// account (pi or scripts/keepalive.mjs) is never overwritten.
+		async set(provider: string, credential: AuthStorageEntry): Promise<void> {
+			await updateAuthJson(authJsonPath(), (data: Record<string, unknown>) => {
+				data[provider] = credential;
+			});
 			void modelRegistry.refresh({ providers: [provider] });
 		},
-		logout(provider: string): Promise<void> {
+		async logout(provider: string): Promise<void> {
 			if (typeof runtime?.logout === "function") return runtime.logout(provider);
-			const data = readAuthJson();
-			if (!(provider in data)) return Promise.resolve();
-			delete data[provider];
-			try {
-				writeFileSync(authJsonPath(), JSON.stringify(data, null, 2), { mode: 0o600 });
-			} catch {
-				return Promise.resolve();
-			}
-			void modelRegistry.refresh({ providers: [provider] });
-			return Promise.resolve();
+			const changed = await updateAuthJson(authJsonPath(), (data: Record<string, unknown>) => {
+				if (!(provider in data)) return false;
+				delete data[provider];
+			});
+			if (changed) void modelRegistry.refresh({ providers: [provider] });
 		},
 	};
 }
@@ -530,7 +518,7 @@ async function loginSubscription(ctx: ExtensionCommandContext, entry: SubEntry):
 					},
 					signal: dialog.signal,
 				});
-				getAuthStorage(ctx).set(providerName, { ...credential, type: "oauth" });
+				await getAuthStorage(ctx).set(providerName, { ...credential, type: "oauth" });
 				finish({ ok: true });
 			} catch (error) {
 				finish({

@@ -10,6 +10,7 @@ An account counts as `[sign-in expired]` only while the stored credential still 
 Any new login or successful refresh writes a new `expires`, which clears the state without multi-pass hooking pi's own `/login`.
 
 `scripts/keepalive.mjs` refreshes under `FileAuthStorageBackend.withLockAsync`, imported from pi's install (`dist/core/auth-storage.js`), and re-reads the credential inside the lock: when `expires` changed since it looked, another process already rotated the token and keep-alive writes nothing.
+`/subs login` and `/subs logout` write `auth.json` through the same lock (`updateAuthJson` in `lib/auth-state.mjs`), so they never put back a token another process just rotated.
 
 Normal failover (rate limit, skips, chain hops, in-place retries) goes to the routing trace and one footer status line, never a warning.
 
@@ -25,5 +26,5 @@ Joel saw a wall of `[pool:...]` warnings on every rotation, which hid the one li
 ## Do not undo
 
 - Do not store a token or token hash to identify the rejected credential: `expires` is enough and is not secret.
-- Do not refresh outside `withLockAsync`, and do not drop the in-lock `expires` re-check.
+- Do not refresh or write `auth.json` outside `withLockAsync`, and do not drop the in-lock `expires` re-check.
 - If a pi upgrade moves `dist/core/auth-storage.js`, keep-alive fails with an `error` line and exit 2; fix the path, do not fall back to an unlocked write.
