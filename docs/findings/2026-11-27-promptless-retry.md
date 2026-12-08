@@ -2,7 +2,7 @@
 
 Symptom: two sessions recorded `429` with `rate_limit_error` four times, alternating `anthropic` and `anthropic-2` on `claude-opus-5-5`, then switching back to `anthropic`. The reported terminal message was `Retry failed after 3 attempts`.
 
-Misleading diagnosis: OpenAI was disabled or needed a new login. Neither follows from these errors. The global enabled chain included Codex (`gpt-6.2-astra`), both pool cooldowns were zero and outbrink had no project configuration override when checked.
+Misleading diagnosis: OpenAI was disabled or needed a new login. Neither follows from these errors. The global enabled chain included Codex (`gpt-6.2-astra`), both pool cooldowns were zero and the websites project had no project configuration override when checked.
 
 Mechanism: both logs record custom subagent results before the refusal. Pi can start a run with a custom message instead of a user prompt. PoolManager.ensureCascadeState created a fresh attempted-provider set on every promptless refusal. With cooldown disabled, the previous account was immediately eligible again.
 
