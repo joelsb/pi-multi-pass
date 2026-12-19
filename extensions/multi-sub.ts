@@ -35,6 +35,7 @@
  */
 
 import {
+	appendFileSync,
 	copyFileSync,
 	existsSync,
 	mkdirSync,
@@ -3060,6 +3061,112 @@ function recordExhaustedInLedger(provider: string, at: number): void {
 	}
 }
 
+// -- No-rotate env guard and headless/rotation audit log -------------------
+
+/**
+ * When MULTI_PASS_NO_ROTATE is set to a truthy value (anything non-empty
+ * other than "0", "false", "no", "off"), numbered subscription providers still
+ * register as usual, while automatic pool/chain rotation and proactive switches
+ * are disabled.
+ */
+function isNoRotateEnabled(): boolean {
+	const raw = process.env.MULTI_PASS_NO_ROTATE?.trim().toLowerCase();
+	if (!raw) return false;
+	return raw !== "0" && raw !== "false" && raw !== "no" && raw !== "off";
+}
+
+function auditLogPath(): string {
+	const override = process.env.MULTI_PASS_AUDIT_LOG?.trim();
+	if (override) return override;
+	return join(getAgentDir(), "multi-pass-audit.jsonl");
+}
+
+function isHeadlessInvocation(ctx: ExtensionContext): boolean {
+	if (ctx.hasUI === false) return true;
+	const mode = (ctx as { mode?: string }).mode;
+	if (mode === "print" || mode === "json") return true;
+	const sessionManager = (ctx as { sessionManager?: { getSessionFile?: () => string | undefined } }).sessionManager;
+	if (sessionManager && typeof sessionManager.getSessionFile === "function") {
+		if (!sessionManager.getSessionFile()) return true;
+	}
+	return false;
+}
+
+const AUDIT_USAGE_KEYS = [
+	"input",
+	"output",
+	"cacheRead",
+	"cacheWrite",
+	"reasoning",
+	"totalTokens",
+] as const;
+
+type AuditUsageKey = (typeof AUDIT_USAGE_KEYS)[number];
+type AuditUsage = Partial<Record<AuditUsageKey, number>>;
+
+function extractAuditUsage(messages: readonly unknown[]): AuditUsage | undefined {
+	const totals: AuditUsage = {};
+	let found = false;
+	for (const msg of messages) {
+		if (!msg || typeof msg !== "object") continue;
+		if ((msg as { role?: unknown }).role !== "assistant") continue;
+		const rawUsage = (msg as { usage?: unknown }).usage;
+		if (!rawUsage || typeof rawUsage !== "object") continue;
+		for (const key of AUDIT_USAGE_KEYS) {
+			const val = (rawUsage as Record<string, unknown>)[key];
+			if (typeof val === "number" && Number.isFinite(val)) {
+				totals[key] = (totals[key] ?? 0) + val;
+				found = true;
+			}
+		}
+	}
+	return found ? totals : undefined;
+}
+
+interface AuditLogInput {
+	headless: boolean;
+	rotated: boolean;
+	requestedProvider: string | null;
+	requestedModel: string | null;
+	servedProvider: string | null;
+	servedModel: string | null;
+	stopReason: string | null;
+	usage?: AuditUsage;
+}
+
+/**
+ * Append one compact JSONL audit record (allowlisted metadata + numeric token
+ * counts only; never prompts, secrets, emails, or credentials). Best-effort so
+ * filesystem errors never interrupt a pi turn.
+ */
+function appendAuditLog(input: AuditLogInput): void {
+	try {
+		const path = auditLogPath();
+		const dir = dirname(path);
+		if (dir && !existsSync(dir)) {
+			mkdirSync(dir, { recursive: true });
+		}
+		const record: Record<string, unknown> = {
+			ts: new Date().toISOString(),
+			pid: process.pid,
+			ppid: process.ppid,
+			headless: Boolean(input.headless),
+			rotated: Boolean(input.rotated),
+			requestedProvider: input.requestedProvider ?? null,
+			requestedModel: input.requestedModel ?? null,
+			servedProvider: input.servedProvider ?? null,
+			servedModel: input.servedModel ?? null,
+			stopReason: input.stopReason ?? null,
+		};
+		if (input.usage) {
+			record.usage = input.usage;
+		}
+		appendFileSync(path, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+	} catch {
+		// Best-effort: audit logging must never break a pi turn.
+	}
+}
+
 interface RoutingTraceEntry {
 	timestamp: number;
 	message: string;
@@ -3675,6 +3782,10 @@ class PoolManager {
 		return this.cascadeState;
 	}
 
+	isExpectedReplay(prompt: string | null): boolean {
+		return prompt !== null && this.expectedReplay === prompt;
+	}
+
 	startTurn(prompt: string | null, currentModel?: Model<Api>): void {
 		const isReplay = prompt !== null && this.expectedReplay === prompt;
 		this.expectedReplay = null;
@@ -3730,6 +3841,10 @@ class PoolManager {
 		config: MultiPassConfig,
 	): Promise<boolean> {
 		if (!currentModel) return false;
+		if (isNoRotateEnabled()) {
+			this.recordTrace("rotation skipped (MULTI_PASS_NO_ROTATE=1)");
+			return false;
+		}
 		// A dead refresh token cannot serve this turn either: fail over, never retry in place.
 		if (!isRateLimitError(errorMessage) && !isTerminalOAuthRefreshError(errorMessage)) return false;
 
@@ -3890,6 +4005,7 @@ class PoolManager {
 	 * when the model changed.
 	 */
 	async leaveBlockedProvider(ctx: ExtensionContext, config: MultiPassConfig): Promise<boolean> {
+		if (isNoRotateEnabled()) return false;
 		const currentModel = ctx.model;
 		if (!currentModel) return false;
 		const until = this.getBlockedUntil(currentModel.provider);
@@ -7107,6 +7223,7 @@ export default function multiSub(pi: ExtensionAPI) {
 	// quota-first at session start: begin on the member whose weekly quota
 	// expires soonest. Any failure leaves the session where it is.
 	const startOnExpiringMember = async (ctx: ExtensionContext, effective: EffectiveConfig): Promise<void> => {
+		if (isNoRotateEnabled()) return;
 		try {
 			const model = ctx.model;
 			if (!model) return;
@@ -7136,12 +7253,20 @@ export default function multiSub(pi: ExtensionAPI) {
 		}
 	};
 
+	type ModelRef = { provider: string; model: string };
+	let requestedModelRef: ModelRef | undefined;
+	let turnRotated = false;
+	let pendingSessionStartRotation = false;
+
 	// On session start, reload pools with project-level config
 	pi.on("session_start", async (_event, ctx) => {
 		// Capture the ModelRegistry for resolveTierEquivalent before any failover runs.
 		registryRef = ctx.modelRegistry;
 		const effective = loadEffectiveConfig(ctx.cwd);
 		poolManager.loadPools(effective.pools);
+		requestedModelRef = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
+		turnRotated = false;
+		pendingSessionStartRotation = false;
 
 		const statusParts: string[] = [];
 		const enabledChains = effective.chains.filter((chain) => chain.enabled);
@@ -7166,11 +7291,36 @@ export default function multiSub(pi: ExtensionAPI) {
 		}
 
 		await enforceProjectRestriction(ctx, "session");
+		const beforeStart = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
 		await startOnExpiringMember(ctx, effective);
+		const afterStart = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
+		if (
+			beforeStart &&
+			afterStart &&
+			(beforeStart.provider !== afterStart.provider || beforeStart.model !== afterStart.model)
+		) {
+			requestedModelRef = beforeStart;
+			turnRotated = true;
+			pendingSessionStartRotation = true;
+			appendAuditLog({
+				headless: isHeadlessInvocation(ctx),
+				rotated: true,
+				requestedProvider: beforeStart.provider,
+				requestedModel: beforeStart.model,
+				servedProvider: afterStart.provider,
+				servedModel: afterStart.model,
+				stopReason: "proactive",
+			});
+		}
 	});
 
 	pi.on("model_select", async (_event, ctx) => {
 		await enforceProjectRestriction(ctx, "model");
+		if (!projectRestrictionSwitchInFlight) {
+			pendingSessionStartRotation = false;
+			turnRotated = false;
+			requestedModelRef = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
+		}
 	});
 
 	pi.on("input", async (event, ctx) => {
@@ -7187,14 +7337,43 @@ export default function multiSub(pi: ExtensionAPI) {
 	// Listen for user input to track last prompt
 	pi.on("before_agent_start", async (event, ctx) => {
 		lastUserPrompt = event.prompt;
+		const isReplay = poolManager.isExpectedReplay(event.prompt ?? null);
+		if (!isReplay) {
+			if (pendingSessionStartRotation) {
+				pendingSessionStartRotation = false;
+			} else {
+				requestedModelRef = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
+				turnRotated = false;
+			}
+		}
 		const effective = loadEffectiveConfig(ctx.cwd);
-		await poolManager.leaveBlockedProvider(ctx, normalizeMultiPassConfig({
+		const beforeBlocked = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
+		const leftBlocked = await poolManager.leaveBlockedProvider(ctx, normalizeMultiPassConfig({
 			subscriptions: effective.subscriptions,
 			pools: effective.pools,
 			chains: effective.chains,
 			presets: effective.presets,
 			tiers: effective.tiers,
 		}));
+		const afterBlocked = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
+		if (
+			leftBlocked &&
+			beforeBlocked &&
+			afterBlocked &&
+			(beforeBlocked.provider !== afterBlocked.provider || beforeBlocked.model !== afterBlocked.model)
+		) {
+			if (!requestedModelRef) requestedModelRef = beforeBlocked;
+			turnRotated = true;
+			appendAuditLog({
+				headless: isHeadlessInvocation(ctx),
+				rotated: true,
+				requestedProvider: requestedModelRef.provider,
+				requestedModel: requestedModelRef.model,
+				servedProvider: afterBlocked.provider,
+				servedModel: afterBlocked.model,
+				stopReason: "proactive",
+			});
+		}
 		poolManager.startTurn(event.prompt, ctx.model);
 	});
 
@@ -7231,11 +7410,46 @@ export default function multiSub(pi: ExtensionAPI) {
 
 		const assistantMsg = lastMsg as any;
 		const providerName = ctx.model?.provider;
+		const headless = isHeadlessInvocation(ctx);
+		const usage = extractAuditUsage(event.messages);
+		const msgProvider = typeof assistantMsg.provider === "string" ? assistantMsg.provider : (ctx.model?.provider ?? null);
+		const msgModel = typeof assistantMsg.model === "string" ? assistantMsg.model : (ctx.model?.id ?? null);
+		const stopReason = typeof assistantMsg.stopReason === "string" && assistantMsg.stopReason.length <= 64
+			? assistantMsg.stopReason
+			: null;
+
 		if (assistantMsg.stopReason !== "error") {
 			if (providerName) providersRequiringReauthentication.delete(providerName);
+			if (headless || turnRotated) {
+				appendAuditLog({
+					headless,
+					rotated: turnRotated,
+					requestedProvider: requestedModelRef?.provider ?? msgProvider,
+					requestedModel: requestedModelRef?.model ?? msgModel,
+					servedProvider: msgProvider,
+					servedModel: msgModel,
+					stopReason,
+					usage,
+				});
+			}
+			turnRotated = false;
 			return;
 		}
-		if (!assistantMsg.errorMessage) return;
+		if (!assistantMsg.errorMessage) {
+			if (headless || turnRotated) {
+				appendAuditLog({
+					headless,
+					rotated: turnRotated,
+					requestedProvider: requestedModelRef?.provider ?? msgProvider,
+					requestedModel: requestedModelRef?.model ?? msgModel,
+					servedProvider: msgProvider,
+					servedModel: msgModel,
+					stopReason,
+					usage,
+				});
+			}
+			return;
+		}
 
 		const effective = loadEffectiveConfig(ctx.cwd);
 		if (
@@ -7248,6 +7462,24 @@ export default function multiSub(pi: ExtensionAPI) {
 			ctx.ui.notify(formatSignInAction(providerName, effective), "warning");
 		}
 
+		if (isNoRotateEnabled()) {
+			poolManager.recordTrace("rotation skipped (MULTI_PASS_NO_ROTATE=1)");
+			if (headless) {
+				appendAuditLog({
+					headless,
+					rotated: false,
+					requestedProvider: requestedModelRef?.provider ?? msgProvider,
+					requestedModel: requestedModelRef?.model ?? msgModel,
+					servedProvider: msgProvider,
+					servedModel: msgModel,
+					stopReason,
+					usage,
+				});
+			}
+			return;
+		}
+
+		const fromModel = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
 		const rotated = await poolManager.handleError(
 			assistantMsg.errorMessage,
 			ctx.model,
@@ -7261,6 +7493,39 @@ export default function multiSub(pi: ExtensionAPI) {
 				tiers: effective.tiers,
 			}),
 		);
+		const toModel = ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
+		const modelChanged = Boolean(
+			rotated &&
+			fromModel &&
+			toModel &&
+			(fromModel.provider !== toModel.provider || fromModel.model !== toModel.model),
+		);
+
+		if (modelChanged && toModel) {
+			if (!requestedModelRef && fromModel) requestedModelRef = fromModel;
+			turnRotated = true;
+			appendAuditLog({
+				headless,
+				rotated: true,
+				requestedProvider: requestedModelRef?.provider ?? fromModel?.provider ?? msgProvider,
+				requestedModel: requestedModelRef?.model ?? fromModel?.model ?? msgModel,
+				servedProvider: toModel.provider,
+				servedModel: toModel.model,
+				stopReason,
+				usage,
+			});
+		} else if (headless && !rotated) {
+			appendAuditLog({
+				headless,
+				rotated: turnRotated,
+				requestedProvider: requestedModelRef?.provider ?? msgProvider,
+				requestedModel: requestedModelRef?.model ?? msgModel,
+				servedProvider: msgProvider,
+				servedModel: msgModel,
+				stopReason,
+				usage,
+			});
+		}
 
 		if (rotated && piWillRetryTurn(assistantMsg.errorMessage) && ctx.model) {
 			pendingRetry = { failure: lastMsg, provider: ctx.model.provider, modelId: ctx.model.id };
