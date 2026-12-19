@@ -4145,53 +4145,44 @@ function resolveChainDefaultModelId(effective: EffectiveConfig, providerName: st
 	return undefined;
 }
 
+// Resolve before setModelKeepThinking so the session and confirmation see one target.
 function resolveSwitchTargetModel(
 	ctx: ExtensionContext | ExtensionCommandContext,
 	providerName: string,
 	preferredModelId?: string,
 	currentProvider?: string,
 ): Model<Api> | undefined {
-	if (!getAuthStorage(ctx).hasAuth(providerName)) {
-		return undefined;
-	}
+	if (!getAuthStorage(ctx).hasAuth(providerName)) return undefined;
+	const catalog = ctx.modelRegistry.getAvailable?.() ?? ctx.modelRegistry.getAll?.() ?? [];
+	const models = catalog.filter(model => model.provider === providerName);
+	const pick = (id: string) => {
+		if (/^(?:anthropic|openai(?:-codex)?)(?:-\d+)?$/.test(providerName)) {
+			const family = (name: string) => name.split(/[-.]/).filter(part => !/^\d+$/.test(part)).join("-");
+			const version = (name: string) => name.replace(/-\d{8}$/, "").match(/\d+/g)?.join(".") ?? "";
+			const wanted = family(id);
+			const [latest] = models.filter(model => family(model.id) === wanted).sort((a, b) =>
+				version(b.id).localeCompare(version(a.id), "en", { numeric: true }) ||
+				Number(/-\d{8}$/.test(a.id)) - Number(/-\d{8}$/.test(b.id)));
+			if (latest) return latest;
+		}
+		return ctx.modelRegistry.find(providerName, id);
+	};
 	const effective = loadEffectiveConfig(ctx.cwd);
-	const sameFamily = Boolean(
-		currentProvider &&
-		resolveProviderFamily(currentProvider, effective.pools) ===
-			resolveProviderFamily(providerName, effective.pools),
-	);
-	if (sameFamily && preferredModelId) {
-		const preferred = ctx.modelRegistry.find(providerName, preferredModelId);
-		if (preferred) {
-			return preferred as Model<Api>;
-		}
-	}
-	if (!sameFamily) {
-		const chainModelId = resolveChainDefaultModelId(effective, providerName);
-		if (chainModelId) {
-			const chainModel = ctx.modelRegistry.find(providerName, chainModelId);
-			if (chainModel) {
-				return chainModel as Model<Api>;
-			}
-		}
-	}
-	if (preferredModelId) {
-		const preferred = ctx.modelRegistry.find(providerName, preferredModelId);
-		if (preferred) {
-			return preferred as Model<Api>;
-		}
+	const sameFamily = currentProvider && resolveProviderFamily(currentProvider, effective.pools) ===
+		resolveProviderFamily(providerName, effective.pools);
+	const chainId = sameFamily ? undefined : resolveChainDefaultModelId(effective, providerName);
+	for (const id of [chainId, preferredModelId]) {
+		const chosen = id && pick(id);
+		if (chosen) return chosen;
 	}
 	const baseProvider = getBaseProvider(providerName);
 	if (baseProvider) {
 		for (const baseModel of getModels(baseProvider as any) as Model<Api>[]) {
-			const candidate = ctx.modelRegistry.find(providerName, baseModel.id);
-			if (candidate) {
-				return candidate as Model<Api>;
-			}
+			const candidate = pick(baseModel.id);
+			if (candidate) return candidate;
 		}
 	}
-	const liveModels = ctx.modelRegistry.getAll?.() as Model<Api>[] | undefined;
-	return liveModels?.find((model) => model.provider === providerName);
+	return models.length ? pick(models[0].id) : undefined;
 }
 
 async function handleSubsSwitch(

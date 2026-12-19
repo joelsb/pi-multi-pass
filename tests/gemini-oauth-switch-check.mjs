@@ -85,6 +85,7 @@ async function withScenario({ startModel, config = DEFAULT_CONFIG, models = FULL
 		const handlers = new Map();
 		const commands = new Map();
 		const notifications = [];
+		const switches = [];
 		let currentModel = catalog.get(startModel);
 		assert.ok(currentModel, `start model ${startModel} missing from test catalog`);
 
@@ -101,6 +102,7 @@ async function withScenario({ startModel, config = DEFAULT_CONFIG, models = FULL
 			getThinkingLevel: () => "medium",
 			setThinkingLevel() {},
 			async setModel(model) {
+				switches.push(model.id);
 				currentModel = model;
 				return true;
 			},
@@ -168,10 +170,23 @@ async function withScenario({ startModel, config = DEFAULT_CONFIG, models = FULL
 			}],
 		});
 
-		await fn({ subsSwitch, failCurrent, notifications, current: () => currentModel });
+		await fn({ subsSwitch, failCurrent, notifications, switches, current: () => currentModel });
 	} finally {
 		rmSync(agentDir, { recursive: true, force: true });
 	}
+}
+
+for (const [startModel, provider, latest] of [
+	["anthropic:claude-opus-5-5", "openai-codex", "gpt-6.3-astra"],
+	["anthropic:claude-sonnet-5-5", "anthropic-2", "claude-sonnet-5-10"],
+]) {
+	const models = [...FULL_CATALOG, { provider, id: latest }, { provider, id: "gpt-8-sol" },
+		{ provider, id: "claude-sonnet-5-9" }, { provider: "other", id: "gpt-9-astra" }];
+	await withScenario({ startModel, models }, async ({ subsSwitch, notifications, switches }) => {
+		await subsSwitch(provider);
+		assert.deepEqual(switches, [latest]);
+		assert.ok(notifications.some(({ message }) => message.startsWith("Switched to ") && message.endsWith(`(${latest}).`)));
+	});
 }
 
 // 1. Manual /subs switch from anthropic/claude-opus-5-5 to google-oauth-v2
