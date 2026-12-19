@@ -2973,6 +2973,28 @@ interface PoolState {
 	exhausted: Map<string, number>;
 	/** Cooldown period in ms before retrying an exhausted member */
 	cooldownMs: number;
+	/** Members whose own error named a reset time ("Try again in ~N min"): skipped until then. */
+	blockedUntil: Map<string, number>;
+}
+
+/**
+ * The wait a provider names in its own refusal, in ms. Codex says "Try again in
+ * ~5053 min" for a usage cap that lasts days; the pool cooldown (often 0) would
+ * otherwise make that account look eligible again on the very next turn.
+ */
+export function parseRetryAfterMs(errorMessage: string): number | undefined {
+	const match = errorMessage.match(
+		/try again in\s*~?\s*(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i,
+	);
+	if (!match) return undefined;
+	const amount = Number.parseFloat(match[1]);
+	const unit = match[2].toLowerCase();
+	const scale = unit.startsWith("s") ? 1_000
+		: unit.startsWith("m") ? 60_000
+		: unit.startsWith("h") ? 3_600_000
+		: 86_400_000;
+	const ms = amount * scale;
+	return Number.isFinite(ms) && ms > 0 ? ms : undefined;
 }
 
 // ── Shared exhaustion ledger ───────────────────────────────────────────────
@@ -3063,6 +3085,12 @@ class PoolManager {
 	private providerToPool: Map<string, string> = new Map();
 	private pi: ExtensionAPI;
 	private cascadeState: FailoverCascadeState | null = null;
+	/**
+	 * The prompt this extension just queued as a follow-up replay. Only that
+	 * replay continues the running cascade; any other run, even one with the same
+	 * text (a loop fires the same prompt every few hours), starts a fresh one.
+	 */
+	private expectedReplay: string | null = null;
 	private traceEnabled = false;
 	private routingTrace: RoutingTraceEntry[] = [];
 
@@ -3106,6 +3134,7 @@ class PoolManager {
 				currentIndex: 0,
 				exhausted: new Map(),
 				cooldownMs: DEFAULT_COOLDOWN_MS,
+				blockedUntil: new Map(),
 			};
 			this.poolStates.set(poolName, state);
 		}
@@ -3129,6 +3158,9 @@ class PoolManager {
 				if (!pool.members.includes(member)) {
 					state.exhausted.delete(member);
 				}
+			}
+			for (const member of Array.from(state.blockedUntil.keys())) {
+				if (!pool.members.includes(member)) state.blockedUntil.delete(member);
 			}
 
 			// Map each member to this pool
@@ -3164,6 +3196,20 @@ class PoolManager {
 		return Math.max(local, shared);
 	}
 
+	/** Reset time the provider named in its last refusal, while still in the future. */
+	getBlockedUntil(provider: string): number | undefined {
+		const poolName = this.providerToPool.get(provider);
+		if (!poolName) return undefined;
+		const state = this.getOrCreatePoolState(poolName);
+		const until = state.blockedUntil.get(provider);
+		if (until === undefined) return undefined;
+		if (Date.now() >= until) {
+			state.blockedUntil.delete(provider);
+			return undefined;
+		}
+		return until;
+	}
+
 	getAvailableMembers(
 		pool: PoolConfig,
 		authStorage: AuthCompat,
@@ -3173,6 +3219,7 @@ class PoolManager {
 		return pool.members.filter((member) => {
 			if (!authStorage.hasAuth(member)) return false;
 			if (isProviderDisabled(member)) return false;
+			if (this.getBlockedUntil(member) !== undefined) return false;
 			const exhaustedAt = this.exhaustedAt(state, member);
 			if (exhaustedAt && now - exhaustedAt < state.cooldownMs) return false;
 			if (exhaustedAt && now - exhaustedAt >= state.cooldownMs) {
@@ -3183,6 +3230,7 @@ class PoolManager {
 	}
 
 	isMemberExhausted(pool: PoolConfig, provider: string): boolean {
+		if (this.getBlockedUntil(provider) !== undefined) return true;
 		const state = this.getOrCreatePoolState(pool.name);
 		const exhaustedAt = this.exhaustedAt(state, provider);
 		if (!exhaustedAt) return false;
@@ -3414,6 +3462,8 @@ class PoolManager {
 		const state = this.getOrCreatePoolState(poolName);
 		const at = Date.now();
 		state.exhausted.set(providerName, at);
+		const retryAfterMs = errorMessage === undefined ? undefined : parseRetryAfterMs(errorMessage);
+		if (retryAfterMs !== undefined) state.blockedUntil.set(providerName, at + retryAfterMs);
 		// Publish only an unambiguous capacity error, so every other pi process and
 		// every sub-agent spawned from now on skips this account instead of
 		// rediscovering it. An ambiguous refusal stays in this process: see
@@ -3626,11 +3676,13 @@ class PoolManager {
 	}
 
 	startTurn(prompt: string | null, currentModel?: Model<Api>): void {
+		const isReplay = prompt !== null && this.expectedReplay === prompt;
+		this.expectedReplay = null;
 		if (!prompt) {
 			this.cascadeState = null;
 			return;
 		}
-		if (!this.cascadeState || this.cascadeState.prompt !== prompt) {
+		if (!this.cascadeState || this.cascadeState.prompt !== prompt || !isReplay) {
 			this.cascadeState = {
 				prompt,
 				attemptedProviders: new Set(currentModel ? [currentModel.provider] : []),
@@ -3720,6 +3772,7 @@ class PoolManager {
 				`pool:${pool.name} | retrying ${currentModel.provider} (${currentModel.id}) ${attempt}/${inPlaceMax}`,
 			);
 			await new Promise((resolve) => setTimeout(resolve, inPlaceDelay));
+			this.expectedReplay = lastUserPrompt;
 			this.pi.sendUserMessage(lastUserPrompt, { deliverAs: "followUp" });
 			return true;
 		}
@@ -3818,6 +3871,7 @@ class PoolManager {
 		// 0.84.4 throws "Agent is already processing", because failover runs while
 		// the failed turn is still streaming.
 		if (lastUserPrompt && !piWillRetryTurn(errorMessage)) {
+			this.expectedReplay = lastUserPrompt;
 			this.pi.sendUserMessage(lastUserPrompt, { deliverAs: "followUp" });
 			this.recordTrace("queued follow-up because pi will not retry this error");
 		} else if (piWillRetryTurn(errorMessage)) {
@@ -3827,6 +3881,33 @@ class PoolManager {
 		}
 
 		return true;
+	}
+
+	/**
+	 * Before a run starts on an account whose own refusal named a reset time still
+	 * in the future, move to the first eligible failover candidate instead of
+	 * spending a request the provider already said it will refuse. Returns true
+	 * when the model changed.
+	 */
+	async leaveBlockedProvider(ctx: ExtensionContext, config: MultiPassConfig): Promise<boolean> {
+		const currentModel = ctx.model;
+		if (!currentModel) return false;
+		const until = this.getBlockedUntil(currentModel.provider);
+		if (until === undefined) return false;
+		const plan = this.buildFailoverPlan(currentModel, config, getAuthStorage(ctx), {
+			originModel: this.buildOriginModel(currentModel),
+		});
+		for (const skip of plan.skips) this.recordTrace(skip.detail);
+		for (const candidate of plan.candidates) {
+			const model = ctx.modelRegistry.find(candidate.provider, candidate.modelId);
+			if (!model || !(await setModelKeepThinking(this.pi, model))) continue;
+			const reason = `${currentModel.provider} blocked until ${new Date(until).toISOString()}`;
+			this.recordTrace(`turn moved off ${reason}; selected ${candidate.provider} (${candidate.modelId})`);
+			ctx.ui.setStatus("multi-pass", `switched to ${candidate.provider} (${reason})`);
+			return true;
+		}
+		this.recordTrace(`${currentModel.provider} blocked until ${new Date(until).toISOString()}; no eligible target`);
+		return false;
 	}
 
 	getPoolConfigs(): PoolConfig[] {
@@ -7106,6 +7187,14 @@ export default function multiSub(pi: ExtensionAPI) {
 	// Listen for user input to track last prompt
 	pi.on("before_agent_start", async (event, ctx) => {
 		lastUserPrompt = event.prompt;
+		const effective = loadEffectiveConfig(ctx.cwd);
+		await poolManager.leaveBlockedProvider(ctx, normalizeMultiPassConfig({
+			subscriptions: effective.subscriptions,
+			pools: effective.pools,
+			chains: effective.chains,
+			presets: effective.presets,
+			tiers: effective.tiers,
+		}));
 		poolManager.startTurn(event.prompt, ctx.model);
 	});
 
