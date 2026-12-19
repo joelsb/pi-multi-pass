@@ -1,5 +1,6 @@
 # Findings
 
+- [Account switch announced the old model](2026-12-19-subs-family.md)
 - [The selected account never received the request](2026-12-04-native-retry-budget.md)
 - [Unavailable first candidate ended failover too early](2026-12-03-unavailable-candidate-ended-failover.md)
 - [Account switch reset the thinking level](2026-12-03-account-switch-resets-thinking.md)
