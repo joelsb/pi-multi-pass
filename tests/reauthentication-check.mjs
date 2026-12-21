@@ -41,7 +41,7 @@ const realExpired =
 assert.equal(isTerminalRefreshError(realExpired), true);
 assert.match(
 	source,
-	/if \(!isRateLimitError\(errorMessage\) && !isTerminalOAuthRefreshError\(errorMessage\)\) return false;/,
+	/if \(!isRateLimitError\(errorMessage\) && !isTerminalOAuthRefreshError\(errorMessage\) && !rejectedToken\) return false;/,
 	"handleError must fail over on a terminal OAuth refresh error",
 );
 assert.match(
