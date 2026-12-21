@@ -2612,6 +2612,41 @@ function isTerminalOAuthRefreshError(errorMessage: string): boolean {
 	return isTerminalRefreshError(errorMessage);
 }
 
+const REJECTED_ACCESS_TOKEN_PATTERNS = [
+	/token has expired/i,
+	/\b401\b/,
+	/authentication[_ ]error/i,
+	/invalid[_ ]access[_ ]token/i,
+	/unauthori[sz]ed/i,
+];
+
+/**
+ * The provider refused the access token itself (revoked, signed out
+ * elsewhere), as opposed to a failed refresh, which pi reports as
+ * "OAuth refresh failed".
+ */
+function isRejectedAccessTokenError(errorMessage: string): boolean {
+	if (isTerminalOAuthRefreshError(errorMessage) || /OAuth refresh failed/i.test(errorMessage)) return false;
+	return REJECTED_ACCESS_TOKEN_PATTERNS.some((pattern) => pattern.test(errorMessage));
+}
+
+/**
+ * Mark a rejected OAuth access token expired in auth.json, under pi's lock, so
+ * pi's own refresh runs with the stored refresh token on the next request. pi
+ * refreshes only on the local expiry, which a provider-side revocation does not
+ * change. Writes only when the stored token is still the one that was
+ * rejected and still dated valid: another process may have refreshed it.
+ */
+async function expireRejectedAccessToken(provider: string, now = Date.now()): Promise<boolean> {
+	const seen = readStoredCredential(provider) as { type?: string; access?: string; expires?: number } | undefined;
+	if (seen?.type !== "oauth" || typeof seen.expires !== "number" || seen.expires <= now) return false;
+	return (await updateAuthJson(authJsonPath(), (data: Record<string, unknown>) => {
+		const current = data[provider] as { type?: string; access?: string } | undefined;
+		if (current?.type !== "oauth" || current.access !== seen.access) return false;
+		data[provider] = { ...current, expires: 0 };
+	})) === true;
+}
+
 /** One line for a dead refresh token, still matched by isTerminalOAuthRefreshError. */
 function collapseOAuthRefreshError(errorMessage: string, provider?: string): string | undefined {
 	if (!isTerminalOAuthRefreshError(errorMessage)) return undefined;
@@ -3846,7 +3881,24 @@ class PoolManager {
 			return false;
 		}
 		// A dead refresh token cannot serve this turn either: fail over, never retry in place.
-		if (!isRateLimitError(errorMessage) && !isTerminalOAuthRefreshError(errorMessage)) return false;
+		const rejectedToken = isRejectedAccessTokenError(errorMessage);
+		if (!isRateLimitError(errorMessage) && !isTerminalOAuthRefreshError(errorMessage) && !rejectedToken) return false;
+
+		// A rejected access token: have pi refresh it and replay once on the same
+		// account. pi does not retry the turn itself. A second rejection rotates.
+		if (rejectedToken && lastUserPrompt) {
+			const cascade = this.ensureCascadeState(lastUserPrompt, currentModel);
+			cascade.forcedRefresh ??= new Set();
+			if (!cascade.forcedRefresh.has(currentModel.provider)) {
+				cascade.forcedRefresh.add(currentModel.provider);
+				if (await expireRejectedAccessToken(currentModel.provider)) {
+					this.recordTrace(`${currentModel.provider} rejected its access token; refreshing it and retrying the same account`);
+					this.expectedReplay = lastUserPrompt;
+					this.pi.sendUserMessage(lastUserPrompt, { deliverAs: "followUp" });
+					return true;
+				}
+			}
+		}
 
 		const pool = this.getPoolForProvider(currentModel.provider);
 		if (!pool) return false;
@@ -3897,7 +3949,7 @@ class PoolManager {
 		cascade.failures ??= new Map();
 		cascade.failures.set(
 			currentModel.provider,
-			isTerminalOAuthRefreshError(errorMessage) ? "sign-in expired" : "rate-limited",
+			isTerminalOAuthRefreshError(errorMessage) || rejectedToken ? "sign-in expired" : "rate-limited",
 		);
 
 		const plan = this.buildFailoverPlan(
@@ -5802,6 +5854,8 @@ interface FailoverCascadeState {
 	 * reaches retryInPlaceAttempts(), the next failure rotates.
 	 */
 	retriedInPlace: Map<string, number>;
+	/** Accounts whose rejected access token was already force-refreshed this turn. */
+	forcedRefresh?: Set<string>;
 	/** Accounts that failed this turn, with why, for the one-line status summary. */
 	failures?: Map<string, string>;
 	/** Model that started this turn's cascade, so multi-hop tier mapping does not drift. */
@@ -7391,6 +7445,18 @@ export default function multiSub(pi: ExtensionAPI) {
 		const short = collapseOAuthRefreshError(message.errorMessage, message.provider);
 		if (!short || short === message.errorMessage) return;
 		return { message: { ...event.message, errorMessage: short } as typeof event.message };
+	});
+
+	// Other extensions that call providers outside the turn (memory workers)
+	// report an OAuth access token the provider rejected; force pi's refresh.
+	pi.events?.on("multi-pass:access-token-rejected", async (data: unknown) => {
+		const provider = (data as { provider?: unknown } | undefined)?.provider;
+		if (typeof provider !== "string" || !provider) return;
+		try {
+			await expireRejectedAccessToken(provider);
+		} catch {
+			// A locked or unreadable auth.json leaves the token for the next turn or keepalive.
+		}
 	});
 
 	pi.on("agent_end", async (event: AgentEndEvent, ctx: ExtensionContext) => {
