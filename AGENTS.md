@@ -7,6 +7,7 @@ Extension logic lives in `extensions/multi-sub.ts`; sign-in state and the action
 
 - Every model or account switch calls `setModelKeepThinking` in `extensions/multi-sub.ts`, never `pi.setModel(` directly: a direct call resets the session's thinking level. `tests/set-model-guard-check.mjs` fails on any second `pi.setModel(` call.
 - Never install from `npm:pi-multi-pass`: pi must load `git:github.com/joelsb/pi-multi-pass`, or upstream replaces every fork fix.
+- On any auth or rotation failure of a chat or memory worker, run `bash scripts/fleet-auth-status.sh` (`scripts/fleet-auth-status.sh`) and read every host's state before the first reply to Joel, never only the host that reported it.
 
 ## Commands
 
